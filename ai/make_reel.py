@@ -42,6 +42,7 @@ import psycopg2
 from PIL import Image, ImageFilter, ImageOps
 
 from analyze_photos import ORIENTATION, RAW_EXTENSIONS
+from exif_tool import exiftool
 from scan_exif import load_config
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,7 +87,7 @@ def pick_photos(cur, client_id, label, person, count):
 def raw_jpeg(path):
     """The JPEG inside a RAW file, upright: the full-size one if the camera stored it."""
     for tag in ("-JpgFromRaw", "-PreviewImage"):
-        data = subprocess.run(["exiftool", "-b", tag, str(path)], capture_output=True).stdout
+        data = exiftool.run("-b", tag, path)
         if data:
             break
     else:
@@ -95,8 +96,7 @@ def raw_jpeg(path):
     img.draft("RGB", (W * 2, H * 2))
     img.load()
     if img.getexif().get(0x0112, 1) == 1:  # rotation is stored in the RAW file, not the JPEG
-        value = subprocess.run(["exiftool", "-n", "-s3", "-Orientation", str(path)],
-                               capture_output=True, text=True).stdout.strip()
+        value = exiftool.text("-n", "-s3", "-Orientation", path)
         if value.isdigit() and int(value) in ORIENTATION:
             return img.transpose(ORIENTATION[int(value)])
     return img

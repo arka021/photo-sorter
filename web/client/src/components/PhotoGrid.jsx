@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { api, fmtBytes, fmtDate, fmtNum, labelText, personName, previewUrl, useApi } from '../api.js';
+import { api, fmtBytes, fmtDate, fmtNum, labelText, personName, previewUrl, useApi, workUrl } from '../api.js';
 import FaceCrop from './FaceCrop.jsx';
 import Icon from './Icon.jsx';
 import Loader from './Loader.jsx';
@@ -215,7 +215,9 @@ export function Lightbox({ photos, index, onIndex, onClose, onChanged }) {
       <button className="viewer-close" aria-label="Close" onClick={onClose}><Icon name="close" size={22} /></button>
       {photos.length > 1 && <button className="viewer-nav prev" aria-label="Previous" onClick={() => move(-1)}><Icon name="left" size={26} /></button>}
       <div className="viewer-stage" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-        <img src={previewUrl(item.id)} alt={item.name || ''} />
+        {/* the 1600 px work copy; the 512 px preview if there is none */}
+        <img key={item.id} src={workUrl(item.id)} alt={item.name || ''}
+          onError={(e) => { if (!e.currentTarget.src.endsWith('/preview')) e.currentTarget.src = previewUrl(item.id); }} />
       </div>
       <aside className="viewer-panel">
         {!detail && <div className="muted">Loading…</div>}
@@ -223,6 +225,8 @@ export function Lightbox({ photos, index, onIndex, onClose, onChanged }) {
         {detail && !detail.error && <>
           <div className="viewer-title">{detail.name}</div>
           <div className="muted">{camera}</div>
+          {detail.width && <div className="muted small">{detail.width} × {detail.height} px
+            {detail.companions?.length ? ` · RAW: ${detail.companions.map((c) => c.split(/[\\/]/).pop()).join(', ')}` : ''}</div>}
 
           <div className="viewer-label">Taken</div>
           <div>{fmtDate(detail.taken_at)}</div>

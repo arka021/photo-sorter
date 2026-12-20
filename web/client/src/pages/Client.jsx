@@ -134,18 +134,54 @@ function PeopleTab({ clientId, refresh }) {
 
 // ---------- duplicates: review one group at a time ----------
 
+// Each group: the ticked photos are kept, the others go to backup (the largest is ticked at first).
+// With more than one group, groups can also be ticked and confirmed together.
+async function resolveGroup(groupId, keep) {
+  const r = await api(`/api/duplicates/${groupId}/resolve`, { method: 'POST', body: { keep } });
+  if (r.error) throw new Error(r.error);
+}
+
 function DuplicatesTab({ clientId, onChanged }) {
   const groups = useApi(`/api/duplicates?client=${clientId}`);
   const [done, setDone] = useState({}); // group_id -> 'leaving' | 'gone'
+  const [keeps, setKeeps] = useState({}); // group_id -> ids of the ticked photos (unset: the largest)
+  const [picked, setPicked] = useState(() => new Set()); // ticked groups
+  const [busy, setBusy] = useState(false);
 
   return (
     <Loader state={groups}>
       {(list) => {
         const left = list.filter((g) => done[g.group_id] !== 'gone');
-        const finish = (g) => {
+        const keepOf = (g) => keeps[g.group_id] ?? [g.members[0].id];
+        const finish = (g, reload = true) => {
           setDone((d) => ({ ...d, [g.group_id]: 'leaving' }));
           setTimeout(() => setDone((d) => ({ ...d, [g.group_id]: 'gone' })), 350);
+          setPicked((s) => { const n = new Set(s); n.delete(g.group_id); return n; });
+          if (reload) onChanged();
+        };
+        const chosen = left.filter((g) => picked.has(g.group_id) && done[g.group_id] !== 'leaving');
+        const allPicked = left.length > 0 && left.every((g) => picked.has(g.group_id));
+        const togglePick = (g) => setPicked((s) => {
+          const n = new Set(s);
+          if (n.has(g.group_id)) n.delete(g.group_id); else n.add(g.group_id);
+          return n;
+        });
+        const bulk = async (keepAll) => {
+          const label = keepAll ? 'keep every photo in' : 'confirm';
+          if (!window.confirm(`${label[0].toUpperCase()}${label.slice(1)} ${plural(chosen.length, 'group')}?`)) return;
+          setBusy(true);
+          const errors = [];
+          for (const g of chosen) {
+            try {
+              await resolveGroup(g.group_id, keepAll ? 'all' : keepOf(g));
+              finish(g, false);
+            } catch (e) {
+              errors.push(e.message);
+            }
+          }
+          setBusy(false);
           onChanged();
+          if (errors.length) alert(errors.join('\n'));
         };
         if (!left.length) {
           return (
@@ -157,35 +193,59 @@ function DuplicatesTab({ clientId, onChanged }) {
           );
         }
         return (
-          <div className="dups">
-            {list.map((g, i) => done[g.group_id] !== 'gone' && (
-              <DuplicateGroup key={g.group_id} group={g} n={i + 1} of={list.length} leaving={done[g.group_id] === 'leaving'}
-                active={g.group_id === left[0].group_id} onDone={() => finish(g)} />
-            ))}
-          </div>
+          <>
+            {left.length > 1 && (
+              <div className="dup-bulk">
+                <button className={`dup-check ${allPicked ? 'on' : ''}`} disabled={busy}
+                  onClick={() => setPicked(allPicked ? new Set() : new Set(left.map((g) => g.group_id)))}>
+                  <span className="dup-box">{allPicked && <Icon name="check" size={14} />}</span>
+                  Select all groups ({left.length})
+                </button>
+                <span className="muted small">{chosen.length ? `${plural(chosen.length, 'group')} selected` : 'Tick groups to confirm them together'}</span>
+                <span className="grow" />
+                <button className="btn" disabled={busy || !chosen.length} onClick={() => bulk(true)}>Keep all photos in selected</button>
+                <button className="btn primary" disabled={busy || !chosen.length || chosen.some((g) => !keepOf(g).length)}
+                  onClick={() => bulk(false)}>{busy ? 'Working…' : `Confirm selected (${chosen.length})`}</button>
+              </div>
+            )}
+            <div className="dups">
+              {list.map((g, i) => done[g.group_id] !== 'gone' && (
+                <DuplicateGroup key={g.group_id} group={g} n={i + 1} of={list.length} leaving={done[g.group_id] === 'leaving'}
+                  active={g.group_id === left[0].group_id} keep={keepOf(g)} disabled={busy}
+                  onKeep={(ids) => setKeeps((k) => ({ ...k, [g.group_id]: ids }))}
+                  picked={left.length > 1 ? picked.has(g.group_id) : null} onPick={() => togglePick(g)}
+                  onDone={() => finish(g)} />
+              ))}
+            </div>
+          </>
         );
       }}
     </Loader>
   );
 }
 
-function describe(group, picked) {
-  if (group.exact) return 'Exact copy of the same file.';
+function describe(group, keep) {
+  const kept = keep.length === 1 && keep[0] === group.members[0].id ? 'The larger file is kept.'
+    : keep.length === group.members.length ? 'All photos are kept.'
+    : !keep.length ? 'Tick at least one photo to keep.'
+    : `${plural(keep.length, 'ticked photo')} kept, the others go to backup.`;
+  if (group.exact) return `Exact copy of the same file. ${kept}`;
   const s = group.seconds_apart;
   const when = s === null ? '' : s === 0 ? ', taken in the same second' : `, taken ${s < 10 ? s.toFixed(1).replace(/\.0$/, '') : Math.round(s)} second${s === 1 ? '' : 's'} apart`;
-  return `Almost the same photo${when}. ${picked ? 'You picked which one to keep.' : 'The larger file is kept.'}`;
+  return `Almost the same photo${when}. ${kept}`;
 }
 
-function DuplicateGroup({ group, n, of, active, leaving, onDone }) {
-  const [keep, setKeep] = useState(group.members[0].id);
+// picked: null when there is only one group (no group tick), else whether this group is ticked
+function DuplicateGroup({ group, n, of, active, leaving, keep, onKeep, picked, onPick, disabled, onDone }) {
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState(null);
+  const allKept = keep.length === group.members.length;
+  const toggle = (id) => onKeep(keep.includes(id) ? keep.filter((k) => k !== id) : [...keep, id]);
 
   const resolve = async (choice) => {
     setBusy(true);
     try {
-      const r = await api(`/api/duplicates/${group.group_id}/resolve`, { method: 'POST', body: { keep: choice } });
-      if (r.error) alert(r.error);
+      await resolveGroup(group.group_id, choice);
       onDone();
     } catch (e) {
       alert(e.message);
@@ -194,15 +254,17 @@ function DuplicateGroup({ group, n, of, active, leaving, onDone }) {
   };
 
   return (
-    <div className={`dup-card ${active ? '' : 'later'} ${leaving ? 'leaving' : ''}`}>
+    <div className={`dup-card ${active || picked ? '' : 'later'} ${picked ? 'picked' : ''} ${leaving ? 'leaving' : ''}`}>
       <div className="dup-photos">
         {group.members.map((m, i) => {
-          const kept = m.id === keep;
+          const kept = keep.includes(m.id);
           return (
             <figure key={m.id} className={`dup-photo ${kept ? 'kept' : ''}`}>
               <button className="dup-img" style={{ backgroundImage: `url(${previewUrl(m.id)})` }}
-                title={kept ? 'Kept' : 'Click to keep this one instead'} onClick={() => setKeep(m.id)}
-                onDoubleClick={() => setView(i)} />
+                title={kept ? 'Ticked: kept (click to untick)' : 'Click to tick and keep this one'} onClick={() => toggle(m.id)}
+                onDoubleClick={() => setView(i)}>
+                <span className={`dup-tick ${kept ? 'on' : ''}`}>{kept && <Icon name="check" size={16} />}</span>
+              </button>
               <figcaption>
                 <span className="muted">{m.name}, {fmtBytes(m.file_size)}</span>
                 <span className={`badge ${kept ? 'green' : 'red'}`}>{kept ? 'Keep' : 'Move to backup'}</span>
@@ -212,11 +274,23 @@ function DuplicateGroup({ group, n, of, active, leaving, onDone }) {
         })}
       </div>
       <div className="dup-side">
-        <div className="dup-title">Group {n} of {of}</div>
-        <p className="muted">{describe(group, keep !== group.members[0].id)}</p>
+        <div className="dup-title">
+          {picked !== null && (
+            <button className={`dup-check ${picked ? 'on' : ''}`} disabled={disabled} onClick={onPick} title="Tick this group to confirm it with the others">
+              <span className="dup-box">{picked && <Icon name="check" size={14} />}</span>
+            </button>
+          )}
+          Group {n} of {of}
+        </div>
+        <p className="muted">{describe(group, keep)}</p>
+        <button className={`dup-check small ${allKept ? 'on' : ''}`} disabled={busy || disabled}
+          onClick={() => onKeep(allKept ? [group.members[0].id] : group.members.map((m) => m.id))}>
+          <span className="dup-box">{allKept && <Icon name="check" size={14} />}</span>
+          Select all photos ({group.members.length})
+        </button>
         <div className="dup-actions">
-          <button className="btn" disabled={busy} onClick={() => resolve('all')}>{group.members.length > 2 ? 'Keep all' : 'Keep both'}</button>
-          <button className="btn primary" disabled={busy} onClick={() => resolve(keep)}>Confirm</button>
+          <button className="btn" disabled={busy || disabled} onClick={() => resolve('all')}>{group.members.length > 2 ? 'Keep all' : 'Keep both'}</button>
+          <button className="btn primary" disabled={busy || disabled || !keep.length} onClick={() => resolve(keep)}>Confirm</button>
         </div>
       </div>
       {view !== null && (

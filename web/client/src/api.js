@@ -28,6 +28,7 @@ export function useApi(url, refresh) {
 }
 
 export const previewUrl = (id) => `/api/photos/${id}/preview`;
+export const workUrl = (id) => `/api/photos/${id}/work`; // 1600 px; photos made before work copies: 404
 export const personName = (p) => p?.name || `Person ${p?.cluster ?? p?.person_cluster}`;
 export const fmtNum = (n) => Number(n || 0).toLocaleString('en-IN');
 export const plural = (n, word, many = `${word}s`) => `${fmtNum(n)} ${n === 1 ? word : many}`;
@@ -49,7 +50,8 @@ export const labelText = (label) => (label ? label[0].toUpperCase() + label.slic
 const LABEL_TONES = { mehendi: 'green', wedding: 'amber', biday: 'pink', haldi: 'yellow', portrait: 'blue', group: 'purple', other: 'grey' };
 export const labelTone = (label) => {
   if (!label) return 'grey';
-  if (LABEL_TONES[label]) return LABEL_TONES[label];
+  const base = label.replace(/ \d{1,2} [a-z]{3}( \d+)?$/, ''); // "biday 14 dec" has the colour of "biday"
+  if (LABEL_TONES[base]) return LABEL_TONES[base];
   const tones = ['green', 'amber', 'pink', 'blue', 'purple', 'teal'];
   return tones[[...label].reduce((a, c) => a + c.charCodeAt(0), 0) % tones.length];
 };

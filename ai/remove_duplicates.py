@@ -45,7 +45,8 @@ def main():
             # largest file first inside each group, so the first one is the one we keep
             cur.execute(
                 """
-                SELECT d.group_id, p.id, p.path, p.file_size, p.preview_path, p.client_id
+                SELECT d.group_id, p.id, p.path, p.file_size,
+                       ARRAY[p.preview_path, p.work_path], p.client_id
                 FROM duplicates d
                 JOIN photos p ON p.id = d.photo_id
                 WHERE %(client)s::int IS NULL OR d.group_id IN (
@@ -85,8 +86,9 @@ def main():
                     continue
                 dest = BACKUP_DIR / f"{photo_id}_{src.name}"
                 shutil.move(str(src), dest)
-                if preview and Path(preview).exists():
-                    Path(preview).unlink()
+                for made in preview:  # its preview and work copy
+                    if made and Path(made).exists():
+                        Path(made).unlink()
                 cur.execute(
                     "INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size) "
                     "VALUES (%s, %s, %s, %s)",
