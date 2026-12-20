@@ -82,6 +82,18 @@ def encode_text(model, tokenizer, texts):
         return feats / feats.norm(dim=-1, keepdim=True)
 
 
+def open_for_clip(path):
+    """A photo for CLIP: its 1600 px work copy (or the preview if there is none yet), decoded
+    straight at a small size with draft (CLIP looks at 224 px anyway), as RGB."""
+    img = Image.open(path)
+    img.draft("RGB", (448, 448))
+    return img.convert("RGB")
+
+
+# CLIP looks at the work copy (photos.work_path); photos made before work copies: the preview
+PICTURE = "coalesce(work_path, preview_path)"
+
+
 def category_scores(model, preprocess, paths, text_feats):
     """Probability of every category for every photo: tensor [len(paths), categories].
     Photos that cannot be opened are left out."""
@@ -90,7 +102,7 @@ def category_scores(model, preprocess, paths, text_feats):
         images = []
         for p in paths[i:i + BATCH]:
             try:
-                images.append(preprocess(Image.open(p).convert("RGB")))
+                images.append(preprocess(open_for_clip(p)))
             except Exception as e:  # noqa: BLE001 - a broken preview must not stop the run
                 print(f"  could not open {p}: {e}")
         if not images:
@@ -111,7 +123,7 @@ def label_dated_events(cur, client_id, model, preprocess, text_feats, names):
     for n, event_id in enumerate(event_ids, 1):
         print(f"  event {n}/{len(event_ids)}")
         cur.execute(
-            "SELECT preview_path FROM photos WHERE event_id = %s AND preview_path IS NOT NULL ORDER BY taken_at",
+            f"SELECT {PICTURE} FROM photos WHERE event_id = %s AND {PICTURE} IS NOT NULL ORDER BY taken_at",
             (event_id,),
         )
         previews = [r[0] for r in cur.fetchall()]
@@ -140,8 +152,8 @@ def label_undated_photos(cur, client_id, model, preprocess, text_feats, names):
     cur.execute("DELETE FROM events WHERE client_id = %s AND started_at IS NULL", (client_id,))
 
     cur.execute(
-        "SELECT id, preview_path FROM photos "
-        "WHERE client_id = %s AND event_id IS NULL AND preview_path IS NOT NULL ORDER BY id",
+        f"SELECT id, {PICTURE} FROM photos "
+        f"WHERE client_id = %s AND event_id IS NULL AND {PICTURE} IS NOT NULL ORDER BY id",
         (client_id,),
     )
     rows = cur.fetchall()
@@ -156,7 +168,7 @@ def label_undated_photos(cur, client_id, model, preprocess, text_feats, names):
         images = []
         for photo_id, preview in chunk:
             try:
-                images.append(Image.open(preview).convert("RGB"))
+                images.append(open_for_clip(preview))
                 ok.append(photo_id)
             except Exception as e:  # noqa: BLE001
                 print(f"  could not open {preview}: {e}")
@@ -205,6 +217,49 @@ def merge_small_folders(cur, client_id):
     print(f"  only {MIN_PHOTOS_PER_FOLDER - 1} photo, moved to '{OTHER}': {', '.join(sorted(small))}")
 
 
+def day_name(label, when):
+    return f"{label} {when.day} {when.strftime('%b').lower()}"  # e.g. "biday 14 dec"
+
+
+def unique_labels(cur, client_id):
+    """No two folders with the same name: events of a client that got the same label on
+    different days keep their own folder, named with the day ("biday 14 dec", "biday 15 dec";
+    a second one on the same day gets " 2"). Undated groups with the same label become one."""
+    cur.execute(
+        "SELECT label FROM events WHERE client_id = %s AND label IS NOT NULL "
+        "GROUP BY label HAVING count(*) > 1",
+        (client_id,),
+    )
+    for (label,) in cur.fetchall():
+        cur.execute(
+            "SELECT id FROM events WHERE client_id = %s AND label = %s AND started_at IS NULL ORDER BY id",
+            (client_id, label),
+        )
+        undated = [r[0] for r in cur.fetchall()]
+        if len(undated) > 1:
+            cur.execute("UPDATE photos SET event_id = %s WHERE event_id = ANY(%s)", (undated[0], undated[1:]))
+            cur.execute("DELETE FROM events WHERE id = ANY(%s)", (undated[1:],))
+        cur.execute(
+            "SELECT id, started_at FROM events WHERE client_id = %s AND label = %s "
+            "AND started_at IS NOT NULL ORDER BY started_at, id",
+            (client_id, label),
+        )
+        dated = cur.fetchall()
+        if len(dated) + min(len(undated), 1) < 2:
+            continue
+        cur.execute("SELECT label FROM events WHERE client_id = %s AND label IS NOT NULL", (client_id,))
+        taken = {r[0] for r in cur.fetchall()}
+        names = []
+        for event_id, started in dated:
+            name, n = day_name(label, started), 2
+            while name in taken:
+                name, n = f"{day_name(label, started)} {n}", n + 1
+            taken.add(name)
+            cur.execute("UPDATE events SET label = %s WHERE id = %s", (name, event_id))
+            names.append(name)
+        print(f"  '{label}' was on {len(dated)} days: {', '.join(names)}")
+
+
 def main():
     only = client_filter()
     model, preprocess, tokenizer = load_model()
@@ -224,6 +279,7 @@ def main():
                 label_dated_events(cur, client_id, model, preprocess, text_feats, names)
                 label_undated_photos(cur, client_id, model, preprocess, text_feats, names)
                 merge_small_folders(cur, client_id)
+                unique_labels(cur, client_id)
     finally:
         conn.close()
 

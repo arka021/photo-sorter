@@ -15,7 +15,7 @@ export default function EventPage() {
   const save = async (label) => {
     setDraft(null);
     try {
-      await api(`/api/events/${id}`, { method: 'PATCH', body: { label } });
+      await api(`/api/events/${id}`, { method: 'PATCH', body: { label } }); // a name another folder has: error
       event.reload();
     } catch (err) {
       alert(err.message);
