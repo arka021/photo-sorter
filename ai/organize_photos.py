@@ -1,0 +1,130 @@
+"""
+Phase 5: organise photos into real folders, without moving or copying the originals.
+Each photo is HARD-LINKED (same file, shown in more than one folder, takes no extra space):
+
+    sorted/<client>/<event>/          -> every photo of that event
+    sorted/<client>/people/person_N/  -> every photo where person N appears
+                                         (or people/<name>/ once named in the web app)
+
+Usage (from the ai folder, venv active):
+    python organize_photos.py                       # every client
+    python organize_photos.py --client 3            # one client
+    python organize_photos.py --client 3 --clean    # rebuild sorted/<client>/ from scratch,
+                                                    # so renamed events/people leave no old folders
+
+At the end one line per folder is printed:  FOLDER<tab><client>/<folder><tab><photo count>
+(the web app reads these to show what was built).
+"""
+
+import os
+import shutil
+import sys
+from collections import Counter
+from pathlib import Path
+
+import psycopg2
+
+from scan_exif import client_filter, load_config
+
+OUTPUT_DIR = Path(__file__).resolve().parent.parent / "sorted"
+
+
+def safe_name(text):
+    bad = '<>:"/\\|?*'
+    out = "".join("_" if c in bad else c for c in str(text))
+    return out.strip() or "unknown"
+
+
+def place(src: Path, dest_dir: Path, name: str):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / name
+    if dest.exists():
+        return
+    try:
+        os.link(src, dest)  # hard link: no extra space
+    except OSError:
+        shutil.copy2(src, dest)  # fallback if the drives differ
+
+
+def clean(client_dir: Path):
+    """Remove sorted/<client>/ (only links/copies made here; originals are elsewhere)."""
+    root = OUTPUT_DIR.resolve()
+    target = client_dir.resolve()
+    if target.parent != root or not target.is_dir():
+        return  # never delete anything outside sorted/
+    shutil.rmtree(target)
+
+
+def main():
+    client_id = client_filter()
+    do_clean = "--clean" in sys.argv
+
+    conn = psycopg2.connect(**load_config())
+    try:
+        with conn, conn.cursor() as cur:
+            sql = """
+                SELECT p.id, p.path, c.name, e.label
+                FROM photos p
+                JOIN clients c ON c.id = p.client_id
+                LEFT JOIN events e ON e.id = p.event_id
+            """
+            if client_id is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql + " WHERE p.client_id = %s", (client_id,))
+            photos = cur.fetchall()
+
+            cur.execute(
+                "SELECT photo_id, person_cluster FROM faces WHERE person_cluster IS NOT NULL"
+            )
+            people = {}
+            for photo_id, person in cur.fetchall():
+                people.setdefault(photo_id, set()).add(person)
+
+            # names given in the web app (table may not exist if the web app never ran)
+            names = {}
+            cur.execute("SELECT to_regclass('people') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute("SELECT cluster, name FROM people")
+                names = dict(cur.fetchall())
+
+            if do_clean:
+                for client in sorted({row[2] for row in photos}):
+                    clean(OUTPUT_DIR / safe_name(client))
+
+            folders = Counter()
+            event_links = 0
+            person_links = 0
+            for i, (photo_id, path, client, label) in enumerate(photos, 1):
+                src = Path(path)
+                if not src.exists():
+                    print(f"  missing, skipped: {src}")
+                    continue
+
+                name = f"{photo_id}_{src.name}"  # photo id keeps names unique
+                client_dir = OUTPUT_DIR / safe_name(client)
+
+                event_folder = safe_name(label or "unlabeled")
+                place(src, client_dir / event_folder, name)
+                folders[f"{safe_name(client)}/{event_folder}"] += 1
+                event_links += 1
+
+                for person in sorted(people.get(photo_id, [])):
+                    folder = safe_name(names[person]) if person in names else f"person_{person}"
+                    place(src, client_dir / "people" / folder, name)
+                    folders[f"{safe_name(client)}/people/{folder}"] += 1
+                    person_links += 1
+
+                if i % 50 == 0 or i == len(photos):
+                    print(f"  done {i}/{len(photos)}")
+
+            print(f"Processed {len(photos)} photos into {OUTPUT_DIR}")
+            print(f"  event links: {event_links}, person links: {person_links}")
+            for folder, count in sorted(folders.items()):
+                print(f"FOLDER\t{folder}\t{count}")
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,133 @@
+import { useEffect, useState } from 'react';
+import { api, useApi } from '../api.js';
+import Icon from '../components/Icon.jsx';
+
+// ---------- Guest QR: the code guests scan to find their photos (guest_app/) ----------
+// Shows each guest event's QR code, made for the tunnel's current https address
+// (guest_app/make_qr.py). Click the code to show it full screen for phones to scan.
+
+export default function GuestQRPage() {
+  const status = useApi('/api/guest/events');
+  const [slug, setSlug] = useState('');
+  const [qr, setQr] = useState(null); // { link, image }
+  const [making, setMaking] = useState(false);
+  const [error, setError] = useState(null);
+  const [big, setBig] = useState(false);
+
+  const data = status.data;
+  const events = data?.events || [];
+
+  useEffect(() => {
+    if (!slug && events.length) setSlug(events[0].slug);
+  }, [events, slug]);
+
+  const make = async (s = slug) => {
+    if (!s) return;
+    setError(null);
+    setMaking(true);
+    try {
+      setQr(await api('/api/guest/qr', { method: 'POST', body: { slug: s } }));
+    } catch (e) {
+      setQr(null);
+      setError(e.message);
+    } finally {
+      setMaking(false);
+    }
+  };
+
+  // a QR for the chosen event as soon as the tunnel is known
+  useEffect(() => {
+    if (slug && data?.tunnel) make(slug);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug, data?.tunnel]);
+
+  useEffect(() => {
+    if (!big) return undefined;
+    const close = (e) => { if (e.key === 'Escape') setBig(false); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [big]);
+
+  const copy = () => navigator.clipboard?.writeText(qr.link).catch(() => {});
+  const event = events.find((e) => e.slug === slug);
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Guest QR</h1>
+          <p className="sub">Guests scan this code with their phone, take a selfie and pick their photos.</p>
+        </div>
+        <button className="btn" onClick={status.reload}><Icon name="search" size={16} /> Check again</button>
+      </div>
+
+      {status.loading && !data && <div className="muted">Loading…</div>}
+      {status.error && <div className="form-error">{status.error.message}</div>}
+
+      {data && (
+        <div className="panel guest-status">
+          <div className={`guest-dot ${data.guestApp.running ? 'ok' : 'bad'}`}>
+            <b>Guest app</b>
+            <span>{data.guestApp.running ? `running (${data.guestApp.local})` : 'not running'}</span>
+          </div>
+          <div className={`guest-dot ${data.tunnel ? 'ok' : 'bad'}`}>
+            <b>Tunnel for phones</b>
+            <span>{data.tunnel || 'not running'}</span>
+          </div>
+          {(!data.guestApp.running || !data.tunnel) && (
+            <div className="guest-help">
+              <b>Start what is missing</b> (PowerShell, in C:\Arka\Node\photo-sorter), keep the windows open, then press <i>Check again</i>:
+              {!data.guestApp.running && <pre>.\ai\venv\Scripts\python.exe guest_app\main.py</pre>}
+              {!data.tunnel && <pre>cloudflared tunnel --url http://localhost:{new URL(data.guestApp.local).port}</pre>}
+            </div>
+          )}
+        </div>
+      )}
+
+      {data && events.length === 0 && (
+        <div className="empty">No guest events yet (run db\guest_schema.sql to create the tables and the “test” event).</div>
+      )}
+
+      {events.length > 0 && (
+        <div className="panel guest-qr">
+          <div className="guest-qr-side">
+            <label className="field">
+              <span>Event</span>
+              <select value={slug} onChange={(e) => setSlug(e.target.value)}>
+                {events.map((e) => <option key={e.slug} value={e.slug}>{e.name} ({e.slug})</option>)}
+              </select>
+            </label>
+            {event && <div className="muted small">{event.guests} guest{event.guests === 1 ? '' : 's'} so far</div>}
+            {qr && (
+              <>
+                <div className="field">
+                  <span>Link</span>
+                  <div className="guest-link mono">{qr.link}</div>
+                </div>
+                <div className="guest-actions">
+                  <button className="btn primary" onClick={() => setBig(true)}><Icon name="qr" size={16} /> Show full screen</button>
+                  <button className="btn" onClick={copy}><Icon name="copy" size={16} /> Copy link</button>
+                  <a className="btn" href={qr.image} download={`${slug}-qr.png`}><Icon name="download" size={16} /> Download</a>
+                  <a className="btn" href={qr.link} target="_blank" rel="noreferrer"><Icon name="external" size={16} /> Open</a>
+                </div>
+                <p className="muted small">The tunnel address changes when the tunnel restarts; this page then makes a new code by itself.</p>
+              </>
+            )}
+            {error && <div className="form-error">{error}</div>}
+          </div>
+          <button className="guest-qr-img" onClick={() => qr && setBig(true)} disabled={!qr} title="Click to show full screen">
+            {qr ? <img src={qr.image} alt={`QR code for ${qr.link}`} />
+              : <span className="muted">{making ? 'Making the QR code…' : data?.tunnel ? '' : 'Start the tunnel to get a QR code'}</span>}
+          </button>
+        </div>
+      )}
+
+      {big && qr && (
+        <div className="guest-qr-full" onClick={() => setBig(false)} role="dialog" aria-label="QR code">
+          <img src={qr.image} alt={`QR code for ${qr.link}`} />
+          <div className="guest-qr-full-hint">Scan with your phone camera · click or press Esc to close</div>
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,1656 @@
+// Photo Sorter web app (Node.js + React): an Express server on top of the same PostgreSQL
+// database the Python pipeline (../ai) writes to.
+//  - JSON API for clients, events, photos, people and duplicate groups
+//  - serves preview images (and originals for JPG/PNG)
+//  - runs the pipeline as Python child processes: a one-click "import" (all steps for one
+//    client), "export" (build the sorted folder), or single steps from Settings
+//  - streams job progress and log to the browser (Server-Sent Events)
+
+import express from 'express';
+import pg from 'pg';
+import dotenv from 'dotenv';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+dotenv.config({ path: path.join(ROOT, '.env') });
+
+const AI_DIR = path.join(ROOT, 'ai');
+const SORTED_DIR = path.join(ROOT, 'sorted');
+const BACKUP_DIR = path.join(ROOT, 'duplicates_backup');
+const PREVIEW_DIR = path.join(ROOT, 'previews');
+const REELS_DIR = path.join(ROOT, 'reels');
+const TEMPLATES_DIR = path.join(ROOT, 'templates');
+const VENV_PY = process.platform === 'win32'
+  ? path.join(AI_DIR, 'venv', 'Scripts', 'python.exe')
+  : path.join(AI_DIR, 'venv', 'bin', 'python');
+const PYTHON = process.env.PYTHON || (fs.existsSync(VENV_PY) ? VENV_PY : 'python');
+const PORT = Number(process.env.WEB_PORT || 3000);
+const HOST = process.env.WEB_HOST || '127.0.0.1'; // local only: this app can run scripts and open files
+
+// keep TIMESTAMP columns as plain strings (no timezone shifting)
+pg.types.setTypeParser(1114, (s) => s);
+pg.types.setTypeParser(20, (s) => Number(s)); // bigint -> number (file sizes)
+
+const pool = new pg.Pool({
+  host: process.env.POSTGRES_HOST || 'localhost',
+  port: Number(process.env.POSTGRES_PORT || 5432),
+  database: process.env.POSTGRES_DB || 'photo_sorter',
+  user: process.env.POSTGRES_USER || 'photo',
+  password: process.env.POSTGRES_PASSWORD || 'change_me',
+  connectionTimeoutMillis: 3000,
+});
+pool.on('error', (e) => console.error('db pool error:', e.message));
+
+let schemaReady = false;
+async function db() {
+  if (!schemaReady) {
+    // tables only the web app needs (also in db/schema.sql)
+    await pool.query('CREATE TABLE IF NOT EXISTS people (cluster INT PRIMARY KEY, name TEXT NOT NULL)');
+    await pool.query(`CREATE TABLE IF NOT EXISTS duplicate_backups (
+      id SERIAL PRIMARY KEY,
+      client_id INT REFERENCES clients(id) ON DELETE CASCADE,
+      original_path TEXT NOT NULL,
+      backup_path TEXT NOT NULL,
+      file_size BIGINT,
+      moved_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    schemaReady = true;
+  }
+  return pool;
+}
+
+const app = express();
+app.use(express.json());
+const CLIENT_DIST = path.join(ROOT, 'web', 'client', 'dist'); // React build (npm run build)
+app.use(express.static(CLIENT_DIST));
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const wrap = (fn) => async (req, res) => {
+  try {
+    await fn(req, res);
+  } catch (e) {
+    if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+    const offline = ['ECONNREFUSED', 'ETIMEDOUT', '57P03', '3D000', '28P01'].includes(e.code);
+    res.status(offline ? 503 : 500).json({ error: offline ? `Database unavailable: ${e.message}` : e.message });
+  }
+};
+const int = (v) => (v === undefined || v === '' || v === null ? null : Number.parseInt(v, 10));
+
+// same rule as safe_name() in ai/organize_photos.py, to find the client's sorted folder
+const safeName = (text) => String(text).replace(/[<>:"/\\|?*]/g, '_').trim() || 'unknown';
+const sortedDirOf = (name) => path.join(SORTED_DIR, safeName(name));
+const insideSorted = (dir) => path.dirname(dir) === SORTED_DIR;
+
+// open a file or folder in Explorer (Finder / file manager elsewhere). Local app only.
+function reveal(target, select = false) {
+  target = path.resolve(target); // exiftool stores C:/a/b.jpg; Explorer needs C:\a\b.jpg
+  let proc;
+  if (process.platform === 'win32') {
+    // explorer wants /select,"C:\path" as one raw argument (Windows paths cannot contain ")
+    const arg = select ? `/select,"${target}"` : `"${target}"`;
+    proc = spawn('explorer.exe', [arg], { windowsVerbatimArguments: true, detached: true, stdio: 'ignore' });
+  } else if (process.platform === 'darwin') {
+    proc = spawn('open', select ? ['-R', target] : [target], { detached: true, stdio: 'ignore' });
+  } else {
+    proc = spawn('xdg-open', [select ? path.dirname(target) : target], { detached: true, stdio: 'ignore' });
+  }
+  proc.on('error', (e) => console.error('could not open file manager:', e.message));
+  proc.unref();
+}
+
+// ---------- overview ----------
+
+app.get('/api/health', async (_req, res) => {
+  const info = {
+    python: PYTHON,
+    root: ROOT,
+    folders: { previews: PREVIEW_DIR, sorted: SORTED_DIR, backup: BACKUP_DIR },
+    platform: process.platform,
+  };
+  try {
+    await (await db()).query('SELECT 1');
+    res.json({ db: true, ...info });
+  } catch (e) {
+    res.json({ db: false, error: e.message, ...info });
+  }
+});
+
+app.get('/api/stats', wrap(async (_req, res) => {
+  const { rows } = await (await db()).query(`
+    SELECT (SELECT count(*) FROM clients)::int AS clients,
+           (SELECT count(*) FROM photos)::int AS photos,
+           (SELECT count(*) FROM duplicate_backups)::int AS backups,
+           (SELECT count(DISTINCT person_cluster) FROM faces)::int AS people`);
+  res.json(rows[0]);
+}));
+
+// ---------- clients & events ----------
+
+const DUP_GROUPS_OF_CLIENT = `
+  (SELECT count(*) FROM (SELECT d.group_id FROM duplicates d
+     WHERE d.group_id IN (SELECT d2.group_id FROM duplicates d2 JOIN photos p2 ON p2.id = d2.photo_id
+                          WHERE p2.client_id = c.id)
+     GROUP BY d.group_id HAVING count(*) > 1) g)::int`;
+
+app.get('/api/clients', wrap(async (_req, res) => {
+  const { rows } = await (await db()).query(`
+    SELECT c.id, c.name, c.created_at,
+           (SELECT count(*) FROM photos p WHERE p.client_id = c.id)::int AS photos,
+           (SELECT count(*) FROM events e WHERE e.client_id = c.id)::int AS events,
+           (SELECT count(*) FROM duplicate_backups b WHERE b.client_id = c.id)::int AS backups,
+           ${DUP_GROUPS_OF_CLIENT} AS dup_groups,
+           (SELECT array_agg(id) FROM (SELECT p.id FROM photos p
+              WHERE p.client_id = c.id AND p.preview_path IS NOT NULL
+              ORDER BY md5(p.id::text) LIMIT 3) s) AS covers
+    FROM clients c ORDER BY c.id DESC`);
+  res.json(rows.map((c) => ({ ...c, covers: c.covers || [], exported: fs.existsSync(sortedDirOf(c.name)) })));
+}));
+
+app.get('/api/clients/:id', wrap(async (req, res) => {
+  const pool = await db();
+  const id = int(req.params.id);
+  const client = (await pool.query(`
+    SELECT c.id, c.name, c.created_at,
+           (SELECT count(*) FROM photos p WHERE p.client_id = c.id)::int AS photos,
+           (SELECT count(*) FROM duplicate_backups b WHERE b.client_id = c.id)::int AS backups,
+           ${DUP_GROUPS_OF_CLIENT} AS dup_groups,
+           (SELECT count(DISTINCT f.person_cluster) FROM faces f JOIN photos p ON p.id = f.photo_id
+             WHERE p.client_id = c.id)::int AS people
+    FROM clients c WHERE c.id = $1`, [id])).rows[0];
+  if (!client) throw new HttpError(404, 'Client not found');
+  const events = (await pool.query(`
+    SELECT e.id, e.label, e.started_at, e.ended_at,
+           (SELECT count(*) FROM photos p WHERE p.event_id = e.id)::int AS photos,
+           (SELECT array_agg(id) FROM (SELECT p2.id FROM photos p2
+              WHERE p2.event_id = e.id AND p2.preview_path IS NOT NULL
+              ORDER BY p2.taken_at, p2.id LIMIT 6) s) AS samples
+    FROM events e WHERE e.client_id = $1 ORDER BY e.started_at`, [id])).rows;
+  const noEvent = (await pool.query(`
+    SELECT count(*)::int AS photos,
+           (SELECT array_agg(id) FROM (SELECT p2.id FROM photos p2
+              WHERE p2.client_id = $1 AND p2.event_id IS NULL AND p2.preview_path IS NOT NULL
+              ORDER BY p2.id LIMIT 6) s) AS samples
+    FROM photos WHERE client_id = $1 AND event_id IS NULL`, [id])).rows[0];
+  res.json({
+    ...client,
+    exported: fs.existsSync(sortedDirOf(client.name)),
+    sortedPath: sortedDirOf(client.name),
+    events: events.filter((e) => e.photos > 0).map((e) => ({ ...e, samples: e.samples || [] })),
+    noEvent: { ...noEvent, samples: noEvent.samples || [] },
+  });
+}));
+
+// Delete a client and everything the pipeline made for it.
+// Original photos are NOT touched: only database rows, previews and sorted/<client>/ (hard links).
+// Files already moved to duplicates_backup/ stay there.
+app.delete('/api/clients/:id', wrap(async (req, res) => {
+  const id = int(req.params.id);
+  if (job.running && (job.clientId === id || job.kind !== 'import')) {
+    throw new HttpError(409, `Wait for "${job.title}" to finish first`);
+  }
+  const pool = await db();
+  const client = (await pool.query('SELECT id, name FROM clients WHERE id = $1', [id])).rows[0];
+  if (!client) throw new HttpError(404, 'Client not found');
+
+  const conn = await pool.connect();
+  let previews = [];
+  let photos = 0;
+  try {
+    await conn.query('BEGIN');
+    const rows = (await conn.query('SELECT preview_path FROM photos WHERE client_id = $1', [id])).rows;
+    previews = rows.map((r) => r.preview_path).filter(Boolean);
+    photos = rows.length;
+    await conn.query('DELETE FROM photos WHERE client_id = $1', [id]); // faces + duplicates cascade
+    await conn.query('DELETE FROM events WHERE client_id = $1', [id]);
+    await conn.query('DELETE FROM clients WHERE id = $1', [id]); // duplicate_backups cascade
+    await conn.query('DELETE FROM people WHERE cluster NOT IN (SELECT DISTINCT person_cluster FROM faces WHERE person_cluster IS NOT NULL)');
+    await conn.query('COMMIT');
+  } catch (e) {
+    await conn.query('ROLLBACK');
+    throw e;
+  } finally {
+    conn.release();
+  }
+
+  // files made by the pipeline for this client
+  for (const p of previews) fs.rmSync(p, { force: true });
+  let sortedRemoved = false;
+  const sameName = (await pool.query('SELECT count(*)::int AS n FROM clients WHERE name = $1', [client.name])).rows[0].n;
+  const sortedDir = sortedDirOf(client.name);
+  if (!sameName && insideSorted(sortedDir) && fs.existsSync(sortedDir)) {
+    fs.rmSync(sortedDir, { recursive: true, force: true });
+    sortedRemoved = true;
+  }
+  res.json({ ok: true, name: client.name, photos, previews: previews.length, sortedRemoved });
+}));
+
+app.post('/api/clients/:id/reveal', wrap(async (req, res) => {
+  const client = (await (await db()).query('SELECT name FROM clients WHERE id = $1', [int(req.params.id)])).rows[0];
+  if (!client) throw new HttpError(404, 'Client not found');
+  const dir = sortedDirOf(client.name);
+  if (!fs.existsSync(dir)) throw new HttpError(404, 'Not exported yet');
+  reveal(dir);
+  res.json({ ok: true });
+}));
+
+app.get('/api/events/:id', wrap(async (req, res) => {
+  const { rows } = await (await db()).query(`
+    SELECT e.id, e.label, e.started_at, e.ended_at, e.client_id, c.name AS client_name,
+           (SELECT count(*) FROM photos p WHERE p.event_id = e.id)::int AS photos
+    FROM events e LEFT JOIN clients c ON c.id = e.client_id WHERE e.id = $1`, [int(req.params.id)]);
+  if (!rows[0]) throw new HttpError(404, 'Event not found');
+  res.json(rows[0]);
+}));
+
+app.patch('/api/events/:id', wrap(async (req, res) => {
+  const label = String(req.body?.label ?? '').trim().toLowerCase() || null;
+  const { rowCount } = await (await db()).query('UPDATE events SET label = $1 WHERE id = $2', [label, int(req.params.id)]);
+  if (!rowCount) throw new HttpError(404, 'Event not found');
+  res.json({ ok: true, label });
+}));
+
+// ---------- photos ----------
+
+app.get('/api/photos', wrap(async (req, res) => {
+  const where = [];
+  const params = [];
+  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); };
+  if (req.query.client) add('p.client_id = ?', int(req.query.client));
+  if (req.query.event === 'none') where.push('p.event_id IS NULL');
+  else if (req.query.event) add('p.event_id = ?', int(req.query.event));
+  if (req.query.person) add('p.id IN (SELECT photo_id FROM faces WHERE person_cluster = ?)', int(req.query.person));
+  if (req.query.label) add('p.event_id IN (SELECT id FROM events WHERE label = ?)', String(req.query.label));
+  if (req.query.q) add('p.path ILIKE ?', `%${req.query.q}%`);
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const limit = Math.min(int(req.query.limit) || 120, 500);
+  const offset = int(req.query.offset) || 0;
+
+  const pool = await db();
+  const total = (await pool.query(`SELECT count(*)::int AS n FROM photos p ${whereSql}`, params)).rows[0].n;
+  const { rows } = await pool.query(`
+    SELECT p.id, p.path, p.taken_at, p.width, p.height, p.file_size, p.event_id,
+           p.preview_path IS NOT NULL AS has_preview
+    FROM photos p ${whereSql}
+    ORDER BY p.taken_at NULLS LAST, p.id
+    LIMIT ${limit} OFFSET ${offset}`, params);
+  res.json({ total, limit, offset, photos: rows.map((r) => ({ ...r, name: path.basename(r.path) })) });
+}));
+
+app.get('/api/photos/:id', wrap(async (req, res) => {
+  const pool = await db();
+  const id = int(req.params.id);
+  const photo = (await pool.query(`
+    SELECT p.id, p.path, p.file_size, p.width, p.height, p.taken_at, p.camera_make, p.camera_model,
+           p.preview_path IS NOT NULL AS has_preview,
+           p.client_id, c.name AS client_name, p.event_id, e.label AS event_label,
+           d.group_id AS duplicate_group
+    FROM photos p
+    LEFT JOIN clients c ON c.id = p.client_id
+    LEFT JOIN events e ON e.id = p.event_id
+    LEFT JOIN duplicates d ON d.photo_id = p.id
+    WHERE p.id = $1`, [id])).rows[0];
+  if (!photo) throw new HttpError(404, 'Photo not found');
+  const faces = (await pool.query(`
+    SELECT f.id, f.bbox, f.person_cluster, pe.name
+    FROM faces f LEFT JOIN people pe ON pe.cluster = f.person_cluster
+    WHERE f.photo_id = $1 ORDER BY f.id`, [id])).rows;
+  // labels this photo can be moved to: the client's event labels, plus "other"
+  const labels = (await pool.query(`
+    SELECT label FROM events WHERE client_id = $1 AND label IS NOT NULL
+    GROUP BY label ORDER BY min(started_at)`, [photo.client_id])).rows.map((r) => r.label);
+  if (!labels.includes('other')) labels.unshift('other');
+  res.json({ ...photo, name: path.basename(photo.path), faces, labels });
+}));
+
+// Move a photo to another folder (event label) of its client: into the client's event with
+// that label (the one closest in time), or a new event with that label. If the sorted folder
+// was already built, its link there moves too, so sorted/<client>/ matches straight away.
+async function movePhoto(pool, id, label) {
+  const photo = (await pool.query(`
+    SELECT p.id, p.path, p.client_id, p.event_id, p.taken_at, c.name AS client_name, e.label AS old_label
+    FROM photos p LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
+    WHERE p.id = $1`, [id])).rows[0];
+  if (!photo) throw new HttpError(404, 'Photo not found');
+
+  let eventId = (await pool.query(`
+    SELECT id FROM events WHERE client_id = $1 AND label = $2
+    ORDER BY CASE WHEN $3::timestamp IS NULL THEN 0
+                  ELSE abs(extract(epoch FROM (started_at - $3::timestamp))) END
+    LIMIT 1`, [photo.client_id, label, photo.taken_at])).rows[0]?.id;
+  if (!eventId) {
+    eventId = (await pool.query(
+      'INSERT INTO events (client_id, label, started_at, ended_at) VALUES ($1, $2, $3, $3) RETURNING id',
+      [photo.client_id, label, photo.taken_at],
+    )).rows[0].id;
+  }
+  await pool.query('UPDATE photos SET event_id = $1 WHERE id = $2', [eventId, id]);
+  if (photo.event_id && photo.event_id !== eventId) {
+    await pool.query('DELETE FROM events e WHERE e.id = $1 AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.event_id = e.id)', [photo.event_id]);
+  }
+
+  // same names as organize_photos.py: sorted/<client>/<label>/<photo id>_<file name>
+  const clientDir = photo.client_name ? sortedDirOf(photo.client_name) : null;
+  if (clientDir && insideSorted(clientDir) && fs.existsSync(clientDir)) {
+    const file = `${photo.id}_${path.basename(photo.path.replace(/\\/g, '/'))}`;
+    const from = path.join(clientDir, safeName(photo.old_label || 'unlabeled'));
+    const to = path.join(clientDir, safeName(label));
+    if (from !== to && fs.existsSync(path.join(from, file))) {
+      fs.mkdirSync(to, { recursive: true });
+      if (!fs.existsSync(path.join(to, file))) fs.renameSync(path.join(from, file), path.join(to, file));
+      else fs.rmSync(path.join(from, file), { force: true });
+      if (!fs.readdirSync(from).length) fs.rmdirSync(from);
+    }
+  }
+  return eventId;
+}
+
+const cleanLabel = (v) => {
+  const label = String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!label) throw new HttpError(400, 'Folder name is required');
+  if (label === 'people' || label.length > 60) throw new HttpError(400, 'Choose another folder name');
+  return label;
+};
+
+app.patch('/api/photos/:id', wrap(async (req, res) => {
+  const label = cleanLabel(req.body?.label);
+  const eventId = await movePhoto(await db(), int(req.params.id), label);
+  res.json({ ok: true, event_id: eventId, label });
+}));
+
+// move several photos at once. Body: { ids: [..], label }
+app.post('/api/photos/move', wrap(async (req, res) => {
+  const label = cleanLabel(req.body?.label);
+  const ids = [...new Set((req.body?.ids || []).map(int).filter(Boolean))];
+  if (!ids.length) throw new HttpError(400, 'Select some photos first');
+  const pool = await db();
+  for (const id of ids) await movePhoto(pool, id, label);
+  res.json({ ok: true, moved: ids.length, label });
+}));
+
+async function sendPhotoFile(req, res, column) {
+  const { rows } = await (await db()).query(`SELECT ${column} AS file FROM photos WHERE id = $1`, [int(req.params.id)]);
+  const file = rows[0]?.file;
+  if (!file || !fs.existsSync(file)) return res.status(404).end();
+  res.set('Cache-Control', 'private, max-age=3600');
+  res.sendFile(path.resolve(file));
+}
+
+app.get('/api/photos/:id/preview', wrap((req, res) => sendPhotoFile(req, res, 'preview_path')));
+
+app.get('/api/photos/:id/original', wrap(async (req, res) => {
+  const { rows } = await (await db()).query('SELECT path FROM photos WHERE id = $1', [int(req.params.id)]);
+  const ext = path.extname(rows[0]?.path || '').toLowerCase();
+  if (!['.jpg', '.jpeg', '.png'].includes(ext)) {
+    return sendPhotoFile(req, res, 'preview_path'); // RAW files: browsers can't show them
+  }
+  return sendPhotoFile(req, res, 'path');
+}));
+
+// show the original file in Explorer
+// show the photo in Explorer: the original file, or (body { where: 'sorted' }) its link in sorted/<client>/<folder>/
+app.post('/api/photos/:id/reveal', wrap(async (req, res) => {
+  const { rows } = await (await db()).query(`
+    SELECT p.id, p.path, c.name AS client_name, e.label FROM photos p
+    LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
+    WHERE p.id = $1`, [int(req.params.id)]);
+  const photo = rows[0];
+  if (!photo) throw new HttpError(404, 'Photo not found');
+  if (req.body?.where === 'sorted') {
+    const target = sortedPlace(photo);
+    if (!target) throw new HttpError(404, 'The sorted folder is not built yet. Click "Export sorted folder" on the client page first.');
+    reveal(target.file && fs.existsSync(target.file) ? target.file : target.dir, !!target.file && fs.existsSync(target.file));
+    return res.json({ ok: true });
+  }
+  if (!fs.existsSync(photo.path)) throw new HttpError(404, `File not found: ${photo.path}`);
+  reveal(photo.path, true);
+  res.json({ ok: true });
+}));
+
+// where organize_photos.py put a photo: sorted/<client>/<label>/<id>_<name>, or null if not built
+function sortedPlace(photo) {
+  if (!photo.client_name) return null;
+  const dir = path.join(sortedDirOf(photo.client_name), safeName(photo.label || photo.event_label || 'unlabeled'));
+  if (!fs.existsSync(dir)) return null;
+  return { dir, file: path.join(dir, `${photo.id}_${path.basename(photo.path.replace(/\\/g, '/'))}`) };
+}
+
+// ---------- people (face clusters) ----------
+
+app.get('/api/people', wrap(async (req, res) => {
+  const params = [];
+  let clientSql = '';
+  if (req.query.client) { params.push(int(req.query.client)); clientSql = 'AND p.client_id = $1'; }
+  const { rows } = await (await db()).query(`
+    SELECT f.person_cluster AS cluster, pe.name,
+           count(DISTINCT f.photo_id)::int AS photos,
+           min(p.client_id) AS client_id,
+           (array_agg(f.photo_id ORDER BY f.bbox[3] * f.bbox[4] DESC))[1] AS photo_id,
+           (array_agg(array_to_string(f.bbox, ',') ORDER BY f.bbox[3] * f.bbox[4] DESC))[1] AS bbox
+    FROM faces f
+    JOIN photos p ON p.id = f.photo_id
+    LEFT JOIN people pe ON pe.cluster = f.person_cluster
+    WHERE f.person_cluster IS NOT NULL ${clientSql}
+    GROUP BY f.person_cluster, pe.name
+    ORDER BY photos DESC, f.person_cluster`, params);
+  const names = new Map((await pool.query('SELECT id, name FROM clients')).rows.map((c) => [c.id, c.name]));
+  res.json(rows.map((r) => ({
+    ...r,
+    client_name: names.get(r.client_id) ?? null,
+    bbox: r.bbox ? r.bbox.split(',').map(Number) : null,
+  })));
+}));
+
+app.put('/api/people/:cluster', wrap(async (req, res) => {
+  const cluster = int(req.params.cluster);
+  const name = String(req.body?.name ?? '').trim();
+  const pool = await db();
+  if (name) {
+    await pool.query(`INSERT INTO people (cluster, name) VALUES ($1, $2)
+                      ON CONFLICT (cluster) DO UPDATE SET name = EXCLUDED.name`, [cluster, name]);
+  } else {
+    await pool.query('DELETE FROM people WHERE cluster = $1', [cluster]);
+  }
+  res.json({ ok: true, cluster, name: name || null });
+}));
+
+// ---------- duplicates ----------
+
+const toDate = (s) => (s ? new Date(String(s).replace(' ', 'T')) : null);
+
+app.get('/api/duplicates', wrap(async (req, res) => {
+  const client = int(req.query.client);
+  const { rows } = await (await db()).query(`
+    SELECT d.group_id, p.id, p.path, p.file_size, p.width, p.height, p.taken_at, p.sha256, p.client_id
+    FROM duplicates d JOIN photos p ON p.id = d.photo_id
+    WHERE $1::int IS NULL OR d.group_id IN (
+      SELECT d2.group_id FROM duplicates d2 JOIN photos p2 ON p2.id = d2.photo_id WHERE p2.client_id = $1)
+    ORDER BY d.group_id, p.file_size DESC NULLS LAST, p.id`, [client]);
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.group_id)) groups.set(r.group_id, []);
+    groups.get(r.group_id).push({ ...r, name: path.basename(r.path) });
+  }
+  // a group left with one photo (the others already moved to backup) is no longer a duplicate
+  res.json([...groups].filter(([, members]) => members.length > 1).map(([group_id, members]) => {
+    const times = members.map((m) => toDate(m.taken_at)?.getTime()).filter((t) => Number.isFinite(t));
+    return {
+      group_id,
+      exact: new Set(members.map((m) => m.sha256)).size === 1,
+      seconds_apart: times.length === members.length ? (Math.max(...times) - Math.min(...times)) / 1000 : null,
+      members, // members[0] is the largest file: kept unless the user picks another
+    };
+  }));
+}));
+
+function moveFile(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch (e) {
+    if (e.code !== 'EXDEV') throw e; // another drive: copy, then remove
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+    fs.unlinkSync(src);
+  }
+}
+
+// Review one duplicate group: keep one photo and move the others to duplicates_backup/,
+// or keep them all (the group is just dismissed).
+app.post('/api/duplicates/:group/resolve', wrap(async (req, res) => {
+  const group = int(req.params.group);
+  const pool = await db();
+  const members = (await pool.query(`
+    SELECT p.id, p.path, p.preview_path, p.file_size, p.client_id
+    FROM duplicates d JOIN photos p ON p.id = d.photo_id WHERE d.group_id = $1`, [group])).rows;
+  if (members.length < 2) throw new HttpError(404, 'This group was already reviewed');
+  if (job.running && members.some((m) => m.client_id === job.clientId)) {
+    throw new HttpError(409, `Wait for "${job.title}" to finish first`);
+  }
+
+  if (req.body?.keep === 'all') {
+    await pool.query('DELETE FROM duplicates WHERE group_id = $1', [group]);
+    return res.json({ ok: true, moved: 0 });
+  }
+  const keepId = int(req.body?.keep);
+  if (!members.some((m) => m.id === keepId)) throw new HttpError(400, 'Pick the photo to keep');
+
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  let moved = 0;
+  const skipped = [];
+  for (const m of members) {
+    if (m.id === keepId) continue;
+    if (fs.existsSync(m.path)) {
+      const dest = path.join(BACKUP_DIR, `${m.id}_${path.basename(m.path)}`);
+      try {
+        moveFile(m.path, dest);
+      } catch (e) {
+        skipped.push(`${path.basename(m.path)}: ${e.message}`);
+        continue;
+      }
+      await pool.query(
+        'INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size) VALUES ($1, $2, $3, $4)',
+        [m.client_id, m.path, dest, m.file_size],
+      );
+      moved++;
+    }
+    if (m.preview_path) fs.rmSync(m.preview_path, { force: true });
+    await pool.query('DELETE FROM photos WHERE id = $1', [m.id]); // its duplicates row cascades
+  }
+  if (!skipped.length) await pool.query('DELETE FROM duplicates WHERE group_id = $1', [group]);
+  res.json({ ok: !skipped.length, moved, skipped, error: skipped.length ? `Could not move: ${skipped.join('; ')}` : undefined });
+}));
+
+// ---------- search by face ----------
+// A photo the user gives is sent to ai/face_worker.py (same face engine as scan_faces.py),
+// which returns a fingerprint per face. Each fingerprint is compared with every stored face
+// (cosine similarity = dot product of unit vectors). Bands match ai/face_engine.py.
+//
+// A look-alike stranger can come close to ONE photo of a person, but not to all of them.
+// So the score of each face is the average of:
+//   - its similarity to the searched face, and
+//   - its similarity to the average of the confident matches (>= SEED, which also agree with each other).
+// Measured on real photos: real matches 0.81-0.94 -> 0.89+, closest strangers 0.77 -> 0.76.
+
+const STRONG_MATCH = 0.82;
+const POSSIBLE_MATCH = 0.70;
+const SEED = 0.80;
+
+let faceWorker = null;
+function startFaceWorker() {
+  const proc = spawn(PYTHON, ['face_worker.py'], {
+    cwd: AI_DIR,
+    env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+    windowsHide: true,
+  });
+  const w = { proc, pending: new Map(), nextId: 1, ready: null, stderr: [] };
+  w.ready = new Promise((resolve, reject) => { w.onReady = resolve; w.onFail = reject; });
+  let buffer = '';
+  proc.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop();
+    for (const line of lines) {
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.ready) { w.onReady(); continue; }
+      const p = w.pending.get(msg.id);
+      if (p) { w.pending.delete(msg.id); p.resolve(msg); }
+    }
+  });
+  proc.stderr.on('data', (chunk) => {
+    w.stderr.push(chunk.toString('utf8'));
+    if (w.stderr.length > 50) w.stderr.shift();
+  });
+  const fail = (why) => {
+    if (faceWorker === w) faceWorker = null;
+    const err = new Error(`Face search could not run: ${why}. ${w.stderr.join('').trim().split('\n').slice(-3).join(' ')}`);
+    w.onFail(err);
+    for (const p of w.pending.values()) p.reject(err);
+    w.pending.clear();
+  };
+  proc.on('error', (e) => fail(e.message));
+  proc.on('close', (code) => fail(`the face worker stopped (exit code ${code})`));
+  return w;
+}
+async function findFaces(file) {
+  faceWorker ??= startFaceWorker();
+  const w = faceWorker;
+  await w.ready; // first time: the face models load (some seconds)
+  const id = w.nextId++;
+  return new Promise((resolve, reject) => {
+    w.pending.set(id, { resolve, reject });
+    w.proc.stdin.write(`${JSON.stringify({ id, path: file })}\n`);
+  });
+}
+
+// every stored fingerprint, kept in memory until the faces table changes
+let faceIndex = { key: null, faces: [] };
+async function storedFaces() {
+  const pool = await db();
+  const sig = (await pool.query(`SELECT count(*)::int AS n, coalesce(max(id), 0)::int AS m,
+    coalesce(sum(person_cluster), 0)::bigint AS s FROM faces WHERE embedding IS NOT NULL`)).rows[0];
+  const key = `${sig.n}-${sig.m}-${sig.s}`;
+  if (faceIndex.key === key) return faceIndex.faces;
+  const { rows } = await pool.query(`
+    SELECT f.id, f.photo_id, f.bbox, f.person_cluster, f.embedding, p.client_id
+    FROM faces f JOIN photos p ON p.id = f.photo_id WHERE f.embedding IS NOT NULL`);
+  const faces = rows.map((r) => {
+    const v = Float32Array.from(r.embedding);
+    let norm = 0;
+    for (const x of v) norm += x * x;
+    norm = Math.sqrt(norm) || 1;
+    for (let i = 0; i < v.length; i++) v[i] /= norm;
+    return { id: r.id, photo_id: r.photo_id, bbox: r.bbox, cluster: r.person_cluster, client_id: r.client_id, v };
+  });
+  faceIndex = { key, faces };
+  return faces;
+}
+const dot = (a, b) => {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s;
+};
+
+// uploaded query photos: token -> faces with fingerprints (kept for an hour, at most 20)
+const queries = new Map();
+function keepQuery(faces) {
+  const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  queries.set(token, { faces, at: Date.now() });
+  for (const [t, q] of queries) if (Date.now() - q.at > 3600_000 || queries.size > 20) queries.delete(t);
+  return token;
+}
+
+app.post('/api/face-search/upload', express.raw({ type: 'image/*', limit: '80mb' }), wrap(async (req, res) => {
+  if (!req.body?.length) throw new HttpError(400, 'Send a photo (JPG or PNG)');
+  const ext = { 'image/png': '.png', 'image/webp': '.webp', 'image/bmp': '.bmp' }[req.get('content-type')] || '.jpg';
+  const file = path.join(os.tmpdir(), `photo-sorter-query-${Date.now()}${ext}`);
+  fs.writeFileSync(file, req.body);
+  try {
+    const answer = await findFaces(file);
+    if (answer.error) throw new HttpError(400, `Could not read this photo (${answer.error})`);
+    const faces = answer.faces.map((f, i) => ({ index: i, box: f.box.map((n) => Math.round(n)), prob: f.prob, v: Float32Array.from(f.embedding) }));
+    const token = keepQuery(faces);
+    res.json({
+      token, width: answer.width, height: answer.height,
+      faces: faces.map(({ index, box, prob }) => ({ index, box, prob })),
+    });
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+}));
+
+// Find a face everywhere. Body: { token, face } (an uploaded photo's face),
+// { faceId } (a stored face) or { cluster } (a person: the average of their faces).
+app.post('/api/face-search', wrap(async (req, res) => {
+  const pool = await db();
+  const faces = await storedFaces();
+  let query;
+  let excludeCluster = null;
+  if (req.body?.token) {
+    const q = queries.get(req.body.token);
+    if (!q) throw new HttpError(410, 'This search has expired. Choose the photo again.');
+    query = q.faces[int(req.body.face) ?? 0]?.v;
+    if (!query) throw new HttpError(400, 'Pick a face');
+  } else if (req.body?.faceId) {
+    query = faces.find((f) => f.id === int(req.body.faceId))?.v;
+    if (!query) throw new HttpError(404, 'Face not found');
+  } else if (req.body?.cluster) {
+    const cluster = int(req.body.cluster);
+    const own = faces.filter((f) => f.cluster === cluster);
+    if (!own.length) throw new HttpError(404, 'Person not found');
+    query = new Float32Array(own[0].v.length);
+    for (const f of own) for (let i = 0; i < query.length; i++) query[i] += f.v[i];
+    const n = Math.sqrt(dot(query, query)) || 1;
+    for (let i = 0; i < query.length; i++) query[i] /= n;
+    excludeCluster = cluster;
+  } else {
+    throw new HttpError(400, 'Choose a photo or a person');
+  }
+
+  // 1. similarity to the searched face
+  let scores = faces.map((f) => dot(query, f.v));
+  // 2. confident matches that also agree with each other confirm the person
+  let seed = faces.filter((_, i) => scores[i] >= SEED);
+  if (seed.length >= 2) {
+    seed = seed.filter((a) => seed.reduce((s, b) => (b === a ? s : s + dot(a.v, b.v)), 0) / (seed.length - 1) >= SEED);
+  }
+  let confirmedBy = 0;
+  if (seed.length >= 2) {
+    const centre = new Float32Array(query.length);
+    for (const f of seed) for (let i = 0; i < centre.length; i++) centre[i] += f.v[i];
+    const n = Math.sqrt(dot(centre, centre)) || 1;
+    for (let i = 0; i < centre.length; i++) centre[i] /= n;
+    scores = scores.map((s, i) => (s + dot(centre, faces[i].v)) / 2);
+    confirmedBy = seed.length;
+  }
+
+  // best matching face per photo
+  const best = new Map();
+  for (const [i, f] of faces.entries()) {
+    const sim = scores[i];
+    if (sim < POSSIBLE_MATCH) continue;
+    const cur = best.get(f.photo_id);
+    if (!cur || sim > cur.sim) best.set(f.photo_id, { ...f, sim });
+  }
+  const hits = [...best.values()].sort((a, b) => b.sim - a.sim).slice(0, 1000);
+  const ids = hits.map((h) => h.photo_id);
+  const info = new Map((await pool.query(`
+    SELECT p.id, p.path, p.taken_at, c.name AS client_name, e.label AS event_label
+    FROM photos p LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
+    WHERE p.id = ANY($1)`, [ids])).rows.map((r) => [r.id, r]));
+  const names = new Map((await pool.query('SELECT cluster, name FROM people')).rows.map((r) => [r.cluster, r.name]));
+
+  res.json({
+    strong: STRONG_MATCH,
+    possible: POSSIBLE_MATCH,
+    searched: faces.length,
+    confirmedBy,
+    results: hits.filter((h) => info.has(h.photo_id)).map((h) => {
+      const p = info.get(h.photo_id);
+      return {
+        photo_id: h.photo_id,
+        face_id: h.id,
+        bbox: h.bbox,
+        similarity: Math.round(h.sim * 1000) / 1000,
+        strong: h.sim >= STRONG_MATCH,
+        same_person: excludeCluster !== null && h.cluster === excludeCluster,
+        cluster: h.cluster,
+        person_name: names.get(h.cluster) ?? null,
+        client_id: h.client_id,
+        client_name: p.client_name,
+        event_label: p.event_label,
+        taken_at: p.taken_at,
+        name: path.basename(p.path),
+        folder: path.dirname(path.resolve(p.path)),
+        sorted_folder: sortedPlace(p)?.dir ?? null,
+      };
+    }),
+  });
+}));
+
+// ---------- sorted folders ----------
+
+function listFolders(dir) {
+  const out = [];
+  const count = (d) => fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isFile()).length;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue;
+    const full = path.join(dir, e.name);
+    if (e.name === 'people') {
+      for (const p of fs.readdirSync(full, { withFileTypes: true })) {
+        if (p.isDirectory()) out.push({ name: `people\\${p.name}`, files: count(path.join(full, p.name)) });
+      }
+    } else {
+      out.push({ name: e.name, files: count(full) });
+    }
+  }
+  return out.sort((a, b) => Number(a.name.startsWith('people')) - Number(b.name.startsWith('people')) || a.name.localeCompare(b.name));
+}
+
+app.get('/api/sorted', wrap(async (_req, res) => {
+  const clients = (await (await db()).query('SELECT id, name FROM clients ORDER BY id DESC')).rows;
+  res.json(clients.map((c) => {
+    const dir = sortedDirOf(c.name);
+    if (!fs.existsSync(dir)) return { ...c, path: dir, exported: false, folders: [] };
+    return { ...c, path: dir, exported: true, builtAt: fs.statSync(dir).mtime, folders: listFolders(dir) };
+  }));
+}));
+
+// native "pick a folder" dialog (Windows). Elsewhere the folder path is typed in.
+app.post('/api/pick-folder', (_req, res) => {
+  if (process.platform !== 'win32') return res.status(501).json({ error: 'Type the folder path instead' });
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }',
+    '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+    "$d.Description = 'Pick the photo folder'",
+    "if ($d.ShowDialog($owner) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }",
+  ].join('; ');
+  execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', script], { timeout: 10 * 60 * 1000 }, (err, stdout) => {
+    if (err && !stdout) return res.status(500).json({ error: 'Could not open the folder picker. Type the path instead.' });
+    res.json({ folder: String(stdout).trim() || null });
+  });
+});
+
+// ---------- jobs: import, export, single pipeline steps ----------
+
+const STEPS = [
+  { id: 'scan', script: 'scan_exif.py', title: 'Reading photo details', detail: 'Read EXIF (date, camera, size) of every JPG/RAW in a folder and register a client.', needsFolder: true },
+  { id: 'analyze', script: 'analyze_photos.py', title: 'Making small previews', detail: 'SHA-256 and perceptual hash of every new photo, and a 512 px preview.' },
+  { id: 'duplicates', script: 'find_duplicates.py', title: 'Finding duplicates', detail: 'Group exact copies (same SHA-256) and look-alikes (pHash distance 5 or less).' },
+  { id: 'remove', script: 'remove_duplicates.py', title: 'Move all duplicates to backup', detail: 'Keep the largest file in each group, move the rest to duplicates_backup. Dry run unless Apply is ticked.', canApply: true },
+  { id: 'events', script: 'group_events.py', title: 'Grouping into events', detail: 'Split each client\'s photos into events wherever there is a gap of more than 3 hours.' },
+  { id: 'classify', script: 'classify_events.py', title: 'Labelling events', detail: 'CLIP looks at the photos and labels each event: wedding, trip (beach, mountains, city), birthday, family, pets, old photos and more. Photos without a date are grouped by what they show.' },
+  { id: 'faces', script: 'scan_faces.py', title: 'Finding faces', detail: 'Find clear faces in an upright 1600 px copy of each photo (MTCNN, 95% sure or more) and store a fingerprint (FaceNet).' },
+  { id: 'cluster', script: 'cluster_faces.py', title: 'Grouping people', detail: 'Faces with similar fingerprints become the same person; two faces in one photo never do.' },
+  { id: 'organize', script: 'organize_photos.py', title: 'Building sorted folders', detail: 'Hard-link every photo into sorted/<client>/<event>/ and sorted/<client>/people/<person>/.' },
+];
+const IMPORT_STEPS = ['scan', 'analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'organize'];
+// "Run all" in Settings for every client: everything except scan (needs a folder) and moving duplicates
+const RUN_ALL_STEPS = ['analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'organize'];
+
+const job = {
+  running: false, kind: null, title: null, step: null, clientId: null, clientName: null,
+  steps: [], stepIndex: -1, done: 0, total: 0, photoCount: 0, result: null, error: null,
+  startedAt: null, endedAt: null, exitCode: null, log: [], proc: null, stopped: false,
+};
+const listeners = new Set();
+
+function emit(type, data) {
+  const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of listeners) res.write(msg);
+}
+function percent() {
+  const n = job.steps.length;
+  if (!n) return 0;
+  if (!job.running && job.exitCode === 0) return 100;
+  const finished = job.steps.filter((s) => s.state === 'done').length;
+  const part = job.running && job.total ? Math.min(1, job.done / job.total) : 0;
+  return Math.round(((finished + part) / n) * 100);
+}
+const jobStatus = () => ({
+  running: job.running, kind: job.kind, title: job.title, step: job.step,
+  clientId: job.clientId, clientName: job.clientName, steps: job.steps, stepIndex: job.stepIndex,
+  done: job.done, total: job.total, photoCount: job.photoCount, percent: percent(),
+  result: job.result, error: job.error, startedAt: job.startedAt, endedAt: job.endedAt, exitCode: job.exitCode,
+});
+let lastEmit = 0;
+function emitStatus(force = false) {
+  const now = Date.now();
+  if (!force && now - lastEmit < 200) return;
+  lastEmit = now;
+  emit('status', jobStatus());
+}
+function logLine(line) {
+  job.log.push(line);
+  if (job.log.length > 5000) job.log.splice(0, job.log.length - 5000);
+  emit('log', line);
+}
+
+// read progress and results from what the Python scripts print
+function readLine(line) {
+  let m = line.match(/^FOLDER\t(.+)\t(\d+)$/);
+  if (m) {
+    job.result ??= { folders: [] };
+    job.result.folders.push({ name: m[1].replace(/\//g, '\\'), files: Number(m[2]) });
+    return emitStatus(true);
+  }
+  m = line.match(/^REEL\t(.+)$/);
+  if (m) {
+    if (job.reelMusic) fs.writeFileSync(m[1].replace(/\.mp4$/i, '.json'), JSON.stringify({ music: job.reelMusic }, null, 2));
+    job.result = { reel: path.relative(REELS_DIR, m[1]).split(path.sep).join('/'), music: job.reelMusic || null };
+    return emitStatus(true);
+  }
+  m = line.match(/^Found (\d+) photo files/);
+  if (m) job.photoCount = Number(m[1]);
+  m = line.match(/\(id=(\d+)\) scanned/);
+  if (m) job.clientId = Number(m[1]);
+  m = line.match(/\b(\d+)\/(\d+)\b/);
+  if (m) {
+    job.done = Number(m[1]);
+    job.total = Number(m[2]);
+    emitStatus();
+  }
+}
+
+function runPython(args) {
+  return new Promise((resolve) => {
+    logLine(`$ python ${args.join(' ')}`);
+    // no shell: arguments are passed as-is, so a folder name can't inject commands
+    const proc = spawn(PYTHON, args, {
+      cwd: AI_DIR,
+      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+      windowsHide: true,
+    });
+    job.proc = proc;
+    let buffer = '';
+    let settled = false;
+    const handle = (line) => { logLine(line); readLine(line); };
+    const onData = (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop();
+      lines.forEach(handle);
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      if (buffer) handle(buffer);
+      job.proc = null;
+      resolve(code);
+    };
+    proc.on('error', (e) => { logLine(`Could not start Python (${PYTHON}): ${e.message}`); finish(-1); });
+    proc.on('close', (code) => finish(code ?? -1));
+  });
+}
+
+// run tasks one after another; tasks = [{ id, label, args: [...] | () => [...] , check?: () => error }]
+function startJob(meta, tasks) {
+  if (job.running) throw new HttpError(409, `"${job.title}" is still running`);
+  Object.assign(job, {
+    running: true, kind: meta.kind, title: meta.title, step: tasks[0].id,
+    clientId: meta.clientId ?? null, clientName: meta.clientName ?? null,
+    steps: tasks.map((t) => ({ id: t.id, label: t.label, state: 'waiting' })), stepIndex: -1,
+    done: 0, total: 0, photoCount: 0, result: null, error: null,
+    startedAt: new Date().toISOString(), endedAt: null, exitCode: null, log: [], stopped: false, reelMusic: null,
+  });
+  emitStatus(true);
+
+  (async () => {
+    let code = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      Object.assign(job, { stepIndex: i, step: t.id, done: 0, total: 0 });
+      job.steps[i].state = 'running';
+      emitStatus(true);
+      code = await runPython(typeof t.args === 'function' ? t.args() : t.args);
+      const problem = code === 0 && t.check ? t.check() : null;
+      if (problem) { job.error = problem; code = -1; }
+      job.steps[i].state = code === 0 ? 'done' : 'failed';
+      if (code !== 0) break;
+    }
+    if (code !== 0 && !job.error) {
+      job.error = job.stopped ? 'Stopped' : `"${job.steps[job.stepIndex].label}" failed (exit code ${code}). The log in Settings shows why.`;
+    }
+    Object.assign(job, { running: false, endedAt: new Date().toISOString(), exitCode: code });
+    logLine(code === 0 ? '✔ finished' : `✖ ${job.error}`);
+    emitStatus(true);
+  })().catch((e) => {
+    Object.assign(job, { running: false, endedAt: new Date().toISOString(), exitCode: -1, error: e.message, proc: null });
+    logLine(`✖ ${e.message}`);
+    emitStatus(true);
+  });
+}
+
+// one click: register the folder as a client and run every step for it (sorted folders included)
+async function startImport(folderArg, nameArg) {
+  const folderIn = String(folderArg || '').trim().replace(/^"(.*)"$/, '$1');
+  const name = String(nameArg || '').trim();
+  if (!folderIn) throw new HttpError(400, 'Pick the photo folder');
+  const folder = path.resolve(folderIn);
+  if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new HttpError(400, 'Folder not found on this computer');
+  const clientName = name || path.basename(folder);
+  if (job.running) throw new HttpError(409, `"${job.title}" is still running`);
+
+  // photos.path comes from exiftool, which writes C:/a/b.jpg on Windows: compare with / everywhere
+  const prefix = (folder.endsWith(path.sep) ? folder : folder + path.sep).replace(/\\/g, '/');
+  const pathSql = process.platform === 'win32' ? "lower(replace(p.path, '\\', '/'))" : 'p.path';
+  const owner = (await (await db()).query(`
+    SELECT c.name FROM photos p JOIN clients c ON c.id = p.client_id
+    WHERE starts_with(${pathSql}, $1) LIMIT 1`, [process.platform === 'win32' ? prefix.toLowerCase() : prefix])).rows[0];
+  if (owner) throw new HttpError(409, `Photos in this folder were already imported as "${owner.name}". Delete that client first to import them again.`);
+
+  const client = () => ['--client', String(job.clientId)];
+  const tasks = IMPORT_STEPS.map((id) => {
+    const s = STEPS.find((x) => x.id === id);
+    if (id === 'scan') {
+      return { id, label: s.title, args: [s.script, folder, clientName], check: () => (job.clientId ? null : 'Could not read the new client id from scan_exif.py') };
+    }
+    if (id === 'organize') return { id, label: s.title, args: () => [s.script, ...client(), '--clean'] };
+    return { id, label: s.title, args: () => [s.script, ...client()] };
+  });
+  startJob({ kind: 'import', title: `Importing ${clientName}`, clientName }, tasks);
+}
+
+app.post('/api/import', wrap(async (req, res) => {
+  await startImport(req.body?.folder, req.body?.name);
+  res.json(jobStatus());
+}));
+
+app.post('/api/clients/:id/export', wrap(async (req, res) => {
+  const client = (await (await db()).query('SELECT id, name FROM clients WHERE id = $1', [int(req.params.id)])).rows[0];
+  if (!client) throw new HttpError(404, 'Client not found');
+  startJob(
+    { kind: 'export', title: `Exporting ${client.name}`, clientId: client.id, clientName: client.name },
+    [{ id: 'organize', label: 'Building sorted folder', args: ['organize_photos.py', '--client', String(client.id), '--clean'] }],
+  );
+  res.json(jobStatus());
+}));
+
+app.get('/api/pipeline/steps', (_req, res) => res.json({ steps: STEPS, python: PYTHON, job: jobStatus() }));
+
+// Settings > Advanced: run one script for every client
+app.post('/api/pipeline/run', wrap(async (req, res) => {
+  const step = STEPS.find((s) => s.id === req.body?.step);
+  if (!step) throw new HttpError(400, 'Unknown step');
+  const args = [step.script];
+  if (step.needsFolder) {
+    const folder = String(req.body.folder || '').trim();
+    if (!folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
+      throw new HttpError(400, 'Folder not found on this computer');
+    }
+    args.push(path.resolve(folder));
+    const client = String(req.body.client || '').trim();
+    if (client) args.push(client);
+  }
+  if (step.canApply && req.body.apply === true) args.push('--apply');
+  startJob({ kind: 'step', title: step.title }, [{ id: step.id, label: step.title, args }]);
+  res.json(jobStatus());
+}));
+
+// Settings: one click runs every step. With a folder it imports that folder (like Import folder);
+// without one it redoes every step for every client.
+app.post('/api/pipeline/run-all', wrap(async (req, res) => {
+  if (String(req.body?.folder || '').trim()) {
+    await startImport(req.body.folder, req.body.client);
+  } else {
+    const tasks = RUN_ALL_STEPS.map((id) => {
+      const s = STEPS.find((x) => x.id === id);
+      return { id, label: s.title, args: id === 'organize' ? [s.script, '--clean'] : [s.script] };
+    });
+    startJob({ kind: 'step', title: 'Running all steps for every client' }, tasks);
+  }
+  res.json(jobStatus());
+}));
+
+app.post('/api/pipeline/stop', (_req, res) => {
+  if (!job.running) return res.status(400).json({ error: 'Nothing is running' });
+  job.stopped = true;
+  job.proc?.kill();
+  logLine('Stop requested');
+  res.json({ ok: true });
+});
+
+app.get('/api/pipeline/stream', (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  res.flushHeaders();
+  res.write(`event: init\ndata: ${JSON.stringify({ job: jobStatus(), log: job.log })}\n\n`);
+  listeners.add(res);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  // res (not req): in current Node, req 'close' fires as soon as the request is read
+  res.on('close', () => { clearInterval(ping); listeners.delete(res); });
+});
+
+// ---------- reels: a short video from one folder of photos, with music from the internet ----------
+// No songs are stored here. The music list comes from online services:
+//  - Trending: Apple Music's chart of most-played songs in a country (no key needed), and
+//    search for any song (iTunes Search); their 30-second previews play in the browser.
+//  - Royalty-free: Openverse (no key), or Jamendo directly with a key (Settings > Music).
+// The reel's VIDEO FILE IS ALWAYS SILENT. The chosen song only plays along in the app's preview
+// (the browser plays the song next to the video); the song is added later in Instagram.
+// The song is remembered next to the reel: reels/<client>/<name>.json.
+// Reels are written to reels/<client>/<folder> - <song> - <time>.mp4.
+
+const SETTINGS_FILE = path.join(ROOT, 'app-settings.json');
+function appSettings() {
+  try { return JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); } catch { return {}; }
+}
+function saveAppSettings(next) {
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ ...appSettings(), ...next }, null, 2));
+}
+const jamendoId = () => process.env.JAMENDO_CLIENT_ID || appSettings().jamendoClientId || '';
+
+// GET a JSON answer from a music service; answers are kept for 30 minutes
+const musicCache = new Map();
+async function getJson(url, { cache = true } = {}) {
+  const hit = cache && musicCache.get(url);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.data;
+  let res;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'PhotoSorter/1.0' } });
+  } catch (e) {
+    throw new HttpError(502, `Could not reach the music service. Check the internet connection. (${e.cause?.code || e.name})`);
+  }
+  if (!res.ok) throw new HttpError(502, `The music service answered ${res.status}`);
+  const data = JSON.parse((await res.text()).trim() || '{}');
+  if (cache) {
+    musicCache.set(url, { at: Date.now(), data });
+    if (musicCache.size > 200) musicCache.delete(musicCache.keys().next().value);
+  }
+  return data;
+}
+
+const country = (v) => (/^[a-z]{2}$/i.test(String(v || '')) ? String(v).toLowerCase() : 'in');
+const appleTrack = (r, rank) => ({
+  id: `apple:${r.trackId}`,
+  source: 'apple',
+  title: r.trackName,
+  artist: r.artistName,
+  album: r.collectionName,
+  image: r.artworkUrl100,
+  preview: r.previewUrl || null,
+  duration: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : null,
+  link: r.trackViewUrl,
+  rank,
+  inReel: false,
+});
+const jamendoTrack = (r) => ({
+  id: `jamendo:${r.id}`,
+  source: 'jamendo',
+  title: r.name,
+  artist: r.artist_name,
+  album: r.album_name,
+  image: r.image || r.album_image,
+  preview: r.audio,
+  duration: r.duration,
+  link: r.shareurl,
+  license: r.license_ccurl,
+  credit: `"${r.name}" by ${r.artist_name} (${r.license_ccurl})`,
+  tags: [...(r.musicinfo?.tags?.genres || []), ...(r.musicinfo?.tags?.vartags || [])].slice(0, 4),
+  inReel: true,
+});
+function jamendoUrl(params) {
+  const id = jamendoId();
+  if (!id) throw new HttpError(400, 'Add your free Jamendo key in Settings > Music first.');
+  const qs = new URLSearchParams({ client_id: id, format: 'json', audioformat: 'mp32', ...params });
+  return `https://api.jamendo.com/v3.0/tracks/?${qs}`;
+}
+async function jamendoTracks(params) {
+  const data = await getJson(jamendoUrl(params));
+  if (data.headers?.status !== 'success') {
+    throw new HttpError(data.headers?.code === 5 ? 400 : 502, `Jamendo: ${data.headers?.error_message || 'no answer'}`);
+  }
+  return data.results;
+}
+
+const openverseTrack = (r) => ({
+  id: `openverse:${r.id}`,
+  source: 'openverse',
+  title: r.title,
+  artist: r.creator || '',
+  album: r.audio_set?.title,
+  image: r.thumbnail,
+  preview: r.url,
+  duration: r.duration ? Math.round(r.duration / 1000) : null,
+  link: r.foreign_landing_url,
+  license: `CC ${String(r.license || '').toUpperCase()} ${r.license_version || ''}`.trim(),
+  licenseUrl: r.license_url,
+  credit: r.attribution || `"${r.title}" by ${r.creator} (${r.license_url})`,
+  tags: (r.genres || []).slice(0, 3),
+  inReel: true,
+});
+const OPENVERSE = 'https://api.openverse.org/v1/audio/';
+
+app.get('/api/music/status', (_req, res) => res.json({ jamendo: !!jamendoId() }));
+
+// most-played songs now, with their 30-second previews
+app.get('/api/music/trending', wrap(async (req, res) => {
+  const cc = country(req.query.country);
+  const chart = await getJson(`https://rss.marketingtools.apple.com/api/v2/${cc}/music/most-played/50/songs.json`);
+  const ids = (chart.feed?.results || []).map((r) => r.id);
+  if (!ids.length) return res.json({ tracks: [], updated: chart.feed?.updated });
+  const found = await getJson(`https://itunes.apple.com/lookup?id=${ids.join(',')}&country=${cc}&entity=song`);
+  const byId = new Map((found.results || []).filter((r) => r.kind === 'song').map((r) => [String(r.trackId), r]));
+  const tracks = ids.map((id, i) => {
+    const r = byId.get(String(id));
+    const c = chart.feed.results[i];
+    return r ? appleTrack(r, i + 1) : {
+      id: `apple:${id}`, source: 'apple', title: c.name, artist: c.artistName, image: c.artworkUrl100,
+      preview: null, duration: null, link: c.url, rank: i + 1, inReel: false,
+    };
+  });
+  res.json({ tracks, updated: chart.feed?.updated, country: cc });
+}));
+
+// search: any song (Apple) or royalty-free music (Jamendo: text, mood/genre tag, order)
+app.get('/api/music/search', wrap(async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  if (req.query.source === 'free' && !jamendoId()) {
+    // royalty-free without a Jamendo key: Openverse, music only, allowed for commercial use
+    const tag = String(req.query.tag || '').trim().toLowerCase();
+    const term = [q, /^[a-z0-9 -]{1,30}$/.test(tag) ? tag : ''].filter(Boolean).join(' ') || 'happy';
+    const qs = new URLSearchParams({ q: term, category: 'music', license_type: 'commercial', source: 'jamendo,ccmixter,freesound', page_size: '20' }); // 20 = most without an account
+    const data = await getJson(`${OPENVERSE}?${qs}`);
+    const tracks = (data.results || []).filter((r) => r.url && (!r.duration || r.duration >= 20000)).map(openverseTrack);
+    return res.json({ tracks, via: 'openverse' });
+  }
+  if (req.query.source === 'jamendo' || req.query.source === 'free') {
+    const order = { week: 'popularity_week', month: 'popularity_month', all: 'popularity_total', new: 'releasedate_desc' }[req.query.order] || 'popularity_week';
+    const params = { limit: '40', order, include: 'musicinfo' };
+    if (q) params.search = q;
+    const tag = String(req.query.tag || '').trim().toLowerCase();
+    if (/^[a-z0-9 -]{1,30}$/.test(tag)) params.tags = tag;
+    return res.json({ tracks: (await jamendoTracks(params)).map(jamendoTrack), via: 'jamendo' });
+  }
+  if (!q) throw new HttpError(400, 'Type a song or artist');
+  const cc = country(req.query.country);
+  const data = await getJson(`https://itunes.apple.com/search?${new URLSearchParams({ term: q, country: cc, media: 'music', entity: 'song', limit: '30' })}`);
+  res.json({ tracks: (data.results || []).map((r) => appleTrack(r)) });
+}));
+
+// Settings > Music: save (and check) the Jamendo key
+app.post('/api/settings/jamendo', wrap(async (req, res) => {
+  const id = String(req.body?.clientId || '').trim();
+  if (id && !/^[A-Za-z0-9]{4,64}$/.test(id)) throw new HttpError(400, 'That does not look like a Jamendo client ID');
+  if (id) {
+    const qs = new URLSearchParams({ client_id: id, format: 'json', limit: '1' });
+    const data = await getJson(`https://api.jamendo.com/v3.0/tracks/?${qs}`, { cache: false });
+    if (data.headers?.status !== 'success') throw new HttpError(400, `Jamendo did not accept this key: ${data.headers?.error_message || 'no answer'}`);
+  }
+  saveAppSettings({ jamendoClientId: id });
+  res.json({ ok: true, jamendo: !!jamendoId() });
+}));
+
+// a reel file inside reels/, given as "<client>/<file>.mp4"
+function reelPath(rel) {
+  const full = path.resolve(REELS_DIR, String(rel || ''));
+  if (!full.startsWith(REELS_DIR + path.sep) || path.extname(full).toLowerCase() !== '.mp4' || !fs.existsSync(full)) {
+    throw new HttpError(404, 'Reel not found');
+  }
+  return full;
+}
+
+// what a reel can be made from: the client's folders (labels) and people
+app.get('/api/clients/:id/reel-sources', wrap(async (req, res) => {
+  const pool = await db();
+  const id = int(req.params.id);
+  const folders = (await pool.query(`
+    SELECT e.label, count(p.id)::int AS photos FROM events e JOIN photos p ON p.event_id = e.id
+    WHERE e.client_id = $1 AND e.label IS NOT NULL GROUP BY e.label ORDER BY min(e.started_at), e.label`, [id])).rows;
+  const people = (await pool.query(`
+    SELECT f.person_cluster AS cluster, pe.name, count(DISTINCT p.id)::int AS photos
+    FROM faces f JOIN photos p ON p.id = f.photo_id LEFT JOIN people pe ON pe.cluster = f.person_cluster
+    WHERE p.client_id = $1 AND f.person_cluster IS NOT NULL
+    GROUP BY f.person_cluster, pe.name ORDER BY count(DISTINCT p.id) DESC`, [id])).rows;
+  res.json({ folders, people });
+}));
+
+// ---------- demo reels (templates): copy the rhythm of a sample reel ----------
+// templates/<id>/demo.<ext> (the uploaded video), meta.json (name), and from
+// ai/analyze_template.py: template.json (length, cuts, shots), audio.m4a (preview only), thumb.jpg
+
+const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.3gp']);
+function readTemplate(id) {
+  if (!/^[\w-]{1,40}$/.test(id)) return null;
+  const dir = path.join(TEMPLATES_DIR, id);
+  try {
+    const t = JSON.parse(fs.readFileSync(path.join(dir, 'template.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+    const demo = fs.readdirSync(dir).find((f) => f.startsWith('demo.'));
+    const base = `/api/template-files/${id}`;
+    return {
+      id, name: meta.name, created: meta.created, ...t,
+      demoUrl: demo ? `${base}/${demo}` : null,
+      audioUrl: t.audio ? `${base}/audio.m4a` : null,
+      thumbUrl: `${base}/thumb.jpg`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/templates', (_req, res) => {
+  const list = fs.existsSync(TEMPLATES_DIR)
+    ? fs.readdirSync(TEMPLATES_DIR).map(readTemplate).filter(Boolean).sort((a, b) => String(b.created).localeCompare(String(a.created)))
+    : [];
+  res.json({ templates: list });
+});
+
+app.post('/api/templates/upload', express.raw({ type: () => true, limit: '400mb' }), wrap(async (req, res) => {
+  const original = path.basename(String(req.query.name || 'demo.mp4'));
+  const ext = path.extname(original).toLowerCase();
+  if (!VIDEO_EXT.has(ext)) throw new HttpError(400, `Use a video file: ${[...VIDEO_EXT].join(', ')}`);
+  if (!req.body?.length) throw new HttpError(400, 'The file is empty');
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const dir = path.join(TEMPLATES_DIR, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const demo = path.join(dir, `demo${ext}`);
+  fs.writeFileSync(demo, req.body);
+  const name = String(req.query.title || '').trim().slice(0, 60) || path.parse(original).name.slice(0, 60);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ name, created: new Date().toISOString(), file: original }, null, 2));
+  try {
+    await new Promise((resolve, reject) => {
+      execFile(PYTHON, ['analyze_template.py', demo, dir], { cwd: AI_DIR, timeout: 5 * 60 * 1000, windowsHide: true },
+        (err, stdout, stderr) => (err ? reject(new Error((stderr || stdout || err.message).trim().split('\n').pop())) : resolve()));
+    });
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new HttpError(400, `Could not read this video: ${e.message}`);
+  }
+  res.json({ ok: true, template: readTemplate(id) });
+}));
+
+app.patch('/api/templates/:id', wrap(async (req, res) => {
+  const t = readTemplate(req.params.id);
+  if (!t) throw new HttpError(404, 'Demo reel not found');
+  const name = String(req.body?.name || '').trim().slice(0, 60);
+  if (!name) throw new HttpError(400, 'Give it a name');
+  const file = path.join(TEMPLATES_DIR, t.id, 'meta.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), name }, null, 2));
+  res.json({ ok: true });
+}));
+
+app.delete('/api/templates/:id', wrap(async (req, res) => {
+  const t = readTemplate(req.params.id);
+  if (!t) throw new HttpError(404, 'Demo reel not found');
+  fs.rmSync(path.join(TEMPLATES_DIR, t.id), { recursive: true, force: true });
+  res.json({ ok: true });
+}));
+
+// the pictures of a demo (one per shot), to use in a reel made in the style of another demo.
+// Demos uploaded before this existed get their pictures the first time they are asked for.
+const framesRunning = new Map();
+function templateFrames(t) {
+  const dir = path.join(TEMPLATES_DIR, t.id);
+  const framesDir = path.join(dir, 'frames');
+  const list = () => (fs.existsSync(framesDir) ? fs.readdirSync(framesDir).filter((f) => /^\d{2,3}\.jpg$/.test(f)).sort() : []);
+  if (list().length >= t.shots.length) return Promise.resolve(list());
+  if (!framesRunning.has(t.id)) {
+    const demo = fs.readdirSync(dir).find((f) => f.startsWith('demo.'));
+    if (!demo) return Promise.resolve(list());
+    framesRunning.set(t.id, new Promise((resolve) => {
+      execFile(PYTHON, ['analyze_template.py', '--frames', path.join(dir, demo), dir],
+        { cwd: AI_DIR, timeout: 5 * 60 * 1000, windowsHide: true }, () => resolve());
+    }).finally(() => framesRunning.delete(t.id)));
+  }
+  return framesRunning.get(t.id).then(list);
+}
+
+app.get('/api/templates/:id/frames', wrap(async (req, res) => {
+  const t = readTemplate(req.params.id);
+  if (!t) throw new HttpError(404, 'Demo reel not found');
+  const files = await templateFrames(t);
+  res.json({ frames: files.map((f) => ({ frame: `${t.id}/${f}`, url: `/api/template-files/${t.id}/frames/${f}` })) });
+}));
+
+app.use('/api/template-files', express.static(TEMPLATES_DIR, { fallthrough: false }));
+
+// ---------- photos of a reel: a draft the user can edit before the video is made ----------
+// POST /api/reels/draft picks the photos (spread over the folder) and gives one slot per photo,
+// with how long it is on screen. The page lets the user replace any photo (another photo of the
+// client, or a new uploaded image) and shows a live preview; POST /api/reels then makes the video
+// with exactly those photos (items).
+
+const REEL_UPLOADS = path.join(ROOT, 'reel-uploads');
+const FAV_DIR = path.join(ROOT, 'favorites');
+const FADE = 0.5;       // same numbers as ai/make_reel.py
+const MIN_SHOW = 2.2;
+const MAX_PHOTOS = 12;
+
+function slideshowSlots(seconds) {
+  const n = Math.max(1, Math.min(MAX_PHOTOS, Math.floor((seconds - FADE) / (MIN_SHOW - FADE))));
+  const show = (seconds + (n - 1) * FADE) / n;
+  return Array.from({ length: n }, (_, i) => +(i === n - 1 ? show : show - FADE).toFixed(3));
+}
+
+async function folderPhotos(pool, clientId, { label, person }) {
+  const rows = person !== undefined
+    ? (await pool.query(`
+        SELECT DISTINCT p.id, p.taken_at FROM photos p JOIN faces f ON f.photo_id = p.id
+        WHERE p.client_id = $1 AND f.person_cluster = $2 AND p.preview_path IS NOT NULL`, [clientId, person])).rows
+    : (await pool.query(`
+        SELECT p.id, p.taken_at FROM photos p JOIN events e ON e.id = p.event_id
+        WHERE p.client_id = $1 AND e.label = $2 AND p.preview_path IS NOT NULL`, [clientId, label])).rows;
+  return rows.sort((a, b) => (a.taken_at === null) - (b.taken_at === null)
+    || String(a.taken_at).localeCompare(String(b.taken_at)) || a.id - b.id);
+}
+
+// what the reel is made of, from the request: client, folder/person, length, demo style
+// The client is optional: without one, every picture is chosen in the editor (pictures of the
+// demo reels, or uploaded ones).
+async function reelInput(pool, body) {
+  const seconds = [15, 30, 45, 60].includes(Number(body?.seconds)) ? Number(body.seconds) : 30;
+  let style = null;
+  if (body?.template) {
+    style = readTemplate(String(body.template));
+    if (!style) throw new HttpError(404, 'This demo reel was deleted');
+  }
+  if (body?.client === undefined || body.client === null || body.client === '') return { client: null, seconds, pick: null, style };
+  const client = (await pool.query('SELECT id, name FROM clients WHERE id = $1', [int(body?.client)])).rows[0];
+  if (!client) throw new HttpError(400, 'This client no longer exists');
+  let pick;
+  if (body?.person !== undefined && body.person !== null && body.person !== '') pick = { person: int(body.person) };
+  else {
+    const label = String(body?.label || '').trim();
+    if (!label) throw new HttpError(400, 'Choose a folder');
+    pick = { label };
+  }
+  return { client, seconds, pick, style };
+}
+
+app.post('/api/reels/draft', wrap(async (req, res) => {
+  const pool = await db();
+  const { client, seconds, pick, style } = await reelInput(pool, req.body);
+  const durations = style ? style.shots : slideshowSlots(seconds);
+  const draft = { mode: style ? 'demo' : 'slideshow', seconds: style ? style.length : seconds, fade: style ? 0 : FADE };
+  if (!client) { // no folder: empty places, filled in the editor
+    res.json({ ...draft, slots: durations.map((d) => ({ duration: d, item: null })), folderPhotos: 0 });
+    return;
+  }
+  const photos = await folderPhotos(pool, client.id, pick);
+  if (!photos.length) throw new HttpError(400, 'No photos in this folder');
+  const n = durations.length;
+  const chosen = photos.length <= n
+    ? Array.from({ length: n }, (_, i) => photos[i % photos.length])
+    : Array.from({ length: n }, (_, i) => photos[Math.floor((i * photos.length) / n)]);
+  res.json({
+    ...draft,
+    slots: durations.map((d, i) => ({ duration: d, item: { photo: chosen[i].id } })),
+    folderPhotos: photos.length,
+  });
+}));
+
+// a new image for a reel (not one of the client's photos)
+app.post('/api/reel-images/upload', express.raw({ type: 'image/*', limit: '80mb' }), wrap(async (req, res) => {
+  if (!req.body?.length) throw new HttpError(400, 'Send a photo (JPG or PNG)');
+  const ext = { 'image/png': '.png', 'image/webp': '.webp' }[req.get('content-type')] || '.jpg';
+  fs.mkdirSync(REEL_UPLOADS, { recursive: true });
+  const name = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+  fs.writeFileSync(path.join(REEL_UPLOADS, name), req.body);
+  res.json({ upload: name, url: `/api/reel-images/${name}` });
+}));
+app.use('/api/reel-images', express.static(REEL_UPLOADS, { fallthrough: false }));
+
+// items from the page -> what make_reel.py reads: [{ photo: id } | { file: path }]
+async function reelItems(pool, items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  if (items.length > 80) throw new HttpError(400, 'Too many photos');
+  const empty = items.filter((x) => !x).length;
+  if (empty) throw new HttpError(400, `${empty} place${empty > 1 ? 's have' : ' has'} no picture yet`);
+  const ids = items.filter((x) => x?.photo).map((x) => int(x.photo));
+  const found = new Set((await pool.query('SELECT id FROM photos WHERE id = ANY($1)', [ids])).rows.map((r) => r.id));
+  return items.map((x) => {
+    if (x?.photo) {
+      if (!found.has(int(x.photo))) throw new HttpError(400, 'A photo of this reel no longer exists');
+      return { photo: int(x.photo) };
+    }
+    if (x?.frame) { // a picture from a demo reel: "<demo id>/<NN>.jpg"
+      const m = /^([\w-]{1,40})\/(\d{2,3}\.jpg)$/.exec(String(x.frame));
+      const file = m && path.join(TEMPLATES_DIR, m[1], 'frames', m[2]);
+      if (!file || !fs.existsSync(file)) throw new HttpError(400, 'A picture from a demo reel is missing');
+      return { file };
+    }
+    const name = String(x?.upload || '');
+    const file = path.join(REEL_UPLOADS, name);
+    if (!/^[\w-]+\.(jpg|png|webp)$/.test(name) || !fs.existsSync(file)) throw new HttpError(400, 'An uploaded photo is missing');
+    return { file };
+  });
+}
+
+// ---------- favorite songs: copied from demo reels, kept in favorites/ ----------
+
+const FAV_INDEX = path.join(FAV_DIR, 'favorites.json');
+const readFavs = () => { try { return JSON.parse(fs.readFileSync(FAV_INDEX, 'utf8')); } catch { return []; } };
+const saveFavs = (list) => { fs.mkdirSync(FAV_DIR, { recursive: true }); fs.writeFileSync(FAV_INDEX, JSON.stringify(list, null, 2)); };
+const favTrack = (f) => ({
+  id: `fav:${f.id}`, favId: f.id, source: 'favorite', title: f.title, artist: f.from ? `from demo “${f.from}”` : '',
+  image: null, preview: `/api/favorite-files/${f.id}.m4a`, duration: f.duration, created: f.created,
+});
+
+app.get('/api/favorites', (_req, res) => res.json({ tracks: readFavs().map(favTrack) }));
+
+app.post('/api/favorites/from-template/:id', wrap(async (req, res) => {
+  const t = readTemplate(req.params.id);
+  if (!t) throw new HttpError(404, 'Demo reel not found');
+  if (!t.audio) throw new HttpError(400, 'This demo reel has no sound');
+  const list = readFavs();
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  fs.mkdirSync(FAV_DIR, { recursive: true });
+  fs.copyFileSync(path.join(TEMPLATES_DIR, t.id, 'audio.m4a'), path.join(FAV_DIR, `${id}.m4a`));
+  const fav = { id, title: t.name, from: t.name, duration: t.length, created: new Date().toISOString() };
+  saveFavs([fav, ...list]);
+  res.json({ ok: true, track: favTrack(fav) });
+}));
+
+app.patch('/api/favorites/:id', wrap(async (req, res) => {
+  const list = readFavs();
+  const f = list.find((x) => x.id === req.params.id);
+  if (!f) throw new HttpError(404, 'Song not found');
+  const title = String(req.body?.title || '').trim().slice(0, 80);
+  if (!title) throw new HttpError(400, 'Give it a name');
+  f.title = title;
+  saveFavs(list);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/favorites/:id', wrap(async (req, res) => {
+  const list = readFavs();
+  const f = list.find((x) => x.id === req.params.id);
+  if (!f) throw new HttpError(404, 'Song not found');
+  fs.rmSync(path.join(FAV_DIR, `${f.id}.m4a`), { force: true });
+  saveFavs(list.filter((x) => x.id !== f.id));
+  res.json({ ok: true });
+}));
+app.use('/api/favorite-files', express.static(FAV_DIR, { fallthrough: false }));
+
+// Make the video. Body: { client, label | person, seconds, template?, templateSound?, items?, music? }
+//  - items: the photos chosen in the editor, in order (else they are picked automatically)
+//  - template + templateSound: the demo's own sound goes INTO the video, as it is
+//  - music from Favorites with inVideo: that song goes into the video
+//  - any other song: the video is silent; the song only plays in the app's preview
+app.post('/api/reels', wrap(async (req, res) => {
+  const pool = await db();
+  if (job.running) throw new HttpError(409, `"${job.title}" is still running`);
+  const { client, seconds, pick, style } = await reelInput(pool, req.body);
+  const args = ['make_reel.py', '--seconds', String(seconds)];
+  if (client) args.push('--client', String(client.id));
+  if (pick?.person !== undefined) args.push('--person', String(pick.person));
+  else if (pick) args.push('--label', pick.label);
+  const what = !pick ? 'mix' : pick.person !== undefined ? 'person' : pick.label;
+  if (style) args.push('--template', path.join(TEMPLATES_DIR, style.id));
+
+  const items = await reelItems(pool, req.body?.items);
+  if (!client && !items) throw new HttpError(400, 'Choose the pictures of the reel first');
+  if (items) {
+    const file = path.join(os.tmpdir(), `photo-sorter-reel-items-${Date.now()}.json`);
+    fs.writeFileSync(file, JSON.stringify(items));
+    args.push('--items', file);
+  }
+
+  // the song for the preview: only what the browser needs to play it again later
+  const m = req.body?.music;
+  const okUrl = (v) => /^(https:\/\/[^\s"']+|\/api\/(template-files\/[\w-]+\/audio|favorite-files\/[\w-]+)\.m4a)$/.test(String(v || ''));
+  let music = m && m.title ? {
+    id: String(m.id || '').slice(0, 80),
+    title: String(m.title).slice(0, 120),
+    artist: String(m.artist || '').slice(0, 120),
+    preview: okUrl(m.preview) ? String(m.preview).slice(0, 500) : null,
+    image: /^https:\/\/[^\s"']+$/.test(String(m.image || '')) ? String(m.image).slice(0, 500) : null,
+    start: Math.max(0, Number(m.start) || 0),
+    source: String(m.source || '').slice(0, 20),
+  } : null;
+
+  const fav = music?.source === 'favorite' && m.inVideo ? readFavs().find((f) => `fav:${f.id}` === music.id) : null;
+  // the sound of a demo reel: of the demo whose cuts are used, or of any other demo
+  const soundOf = req.body?.soundTemplate ? readTemplate(String(req.body.soundTemplate))
+    : req.body?.templateSound ? style : null;
+  if (req.body?.soundTemplate && !soundOf) throw new HttpError(404, 'The demo reel of this song was deleted');
+  if (soundOf && !soundOf.audio) throw new HttpError(400, `“${soundOf.name}” has no sound`);
+  if (soundOf) {
+    args.push('--song-file', path.join(TEMPLATES_DIR, soundOf.id, 'audio.m4a'), '--raw-audio', '--start', '0',
+      '--song-title', `${soundOf.name} (demo sound)`.slice(0, 60));
+    music = { id: `template:${soundOf.id}`, title: `${soundOf.name} (demo's sound)`, artist: '', preview: null, image: null, start: 0, source: 'template', inVideo: true };
+  } else if (fav) {
+    args.push('--song-file', path.join(FAV_DIR, `${fav.id}.m4a`), '--start', String(music.start), '--song-title', fav.title.slice(0, 60));
+    music = { ...music, preview: null, inVideo: true };
+  } else {
+    args.push('--no-music', '--song-title', (music ? music.title : style ? style.name : 'no music').slice(0, 60));
+  }
+  startJob(
+    { kind: 'reel', title: style ? `Making a reel like "${style.name}" (${what})` : `Making a ${seconds}s reel (${what}${music ? `, ${music.title}` : ''})`, clientId: client?.id ?? null, clientName: client?.name ?? 'Without client' },
+    [{ id: 'reel', label: 'Making the reel', args }],
+  );
+  job.reelMusic = music;
+  res.json(jobStatus());
+}));
+
+app.get('/api/reels', (_req, res) => {
+  const out = [];
+  if (fs.existsSync(REELS_DIR)) {
+    for (const c of fs.readdirSync(REELS_DIR, { withFileTypes: true })) {
+      if (!c.isDirectory()) continue;
+      for (const f of fs.readdirSync(path.join(REELS_DIR, c.name), { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.toLowerCase().endsWith('.mp4')) continue;
+        const full = path.join(REELS_DIR, c.name, f.name);
+        const st = fs.statSync(full);
+        let music = null;
+        try { music = JSON.parse(fs.readFileSync(full.replace(/\.mp4$/i, '.json'), 'utf8')).music; } catch { /* no song */ }
+        out.push({ file: `${c.name}/${f.name}`, client: c.name, name: f.name, size: st.size, created: st.mtime, music });
+      }
+    }
+  }
+  res.json({ reels: out.sort((a, b) => b.created - a.created), folder: REELS_DIR });
+});
+app.use('/api/reel-files', express.static(REELS_DIR, { fallthrough: false }));
+app.post('/api/reels/reveal', wrap(async (req, res) => {
+  reveal(reelPath(req.body?.file), true);
+  res.json({ ok: true });
+}));
+app.post('/api/reels/delete', wrap(async (req, res) => {
+  const full = reelPath(req.body?.file);
+  fs.rmSync(full, { force: true });
+  fs.rmSync(full.replace(/\.mp4$/i, '.txt'), { force: true });
+  fs.rmSync(full.replace(/\.mp4$/i, '.json'), { force: true });
+  res.json({ ok: true });
+}));
+
+// ---------- guest photo delivery (guest_app/): the QR code guests scan with their phone ----------
+// The guest app (FastAPI, port GUEST_PORT) is a separate program; this only shows its QR codes.
+// The phone address comes from the running Cloudflare quick tunnel, which tells its own address on
+// its local metrics port (127.0.0.1:20241-20245/quicktunnel), so the QR is right even after it changes.
+const GUEST_DIR = path.join(ROOT, 'guest_app');
+const GUEST_QR_DIR = path.join(GUEST_DIR, 'qr');
+const GUEST_PORT = Number(process.env.GUEST_PORT || 8000);
+const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+async function tunnelAddress() {
+  for (let port = 20241; port <= 20245; port++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/quicktunnel`, { signal: AbortSignal.timeout(800) });
+      const d = r.ok ? await r.json() : null;
+      if (d?.hostname) return `https://${d.hostname}`;
+    } catch { /* not this port */ }
+  }
+  return null;
+}
+
+async function guestAppRunning() {
+  try {
+    const r = await fetch(`http://127.0.0.1:${GUEST_PORT}/static/event.js`, { signal: AbortSignal.timeout(1500) });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/guest/events', wrap(async (_req, res) => {
+  const pool = await db();
+  let events = [];
+  try {
+    events = (await pool.query(`
+      SELECT e.id, e.slug, e.name, count(g.id)::int AS guests
+      FROM guest_events e LEFT JOIN guest_visitors g ON g.event_id = e.id
+      GROUP BY e.id ORDER BY e.created_at DESC`)).rows;
+  } catch (e) {
+    if (e.code !== '42P01') throw e; // 42P01: guest tables not created yet (db/guest_schema.sql)
+  }
+  const [tunnel, running] = await Promise.all([tunnelAddress(), guestAppRunning()]);
+  res.json({ events, tunnel, guestApp: { running, local: `http://127.0.0.1:${GUEST_PORT}` } });
+}));
+
+// (re)make the QR code of an event for the tunnel's current address: guest_app/make_qr.py
+app.post('/api/guest/qr', wrap(async (req, res) => {
+  const slug = String(req.body?.slug || '');
+  if (!SLUG_RE.test(slug)) throw new HttpError(400, 'Not a valid event');
+  const base = await tunnelAddress();
+  if (!base) throw new HttpError(409, 'The tunnel is not running, so phones cannot reach the guest page. Start it first.');
+  await new Promise((resolve, reject) => {
+    execFile(PYTHON, ['make_qr.py', slug, base], { cwd: GUEST_DIR, timeout: 60 * 1000, windowsHide: true },
+      (err, stdout, stderr) => (err ? reject(new HttpError(400, (stderr || stdout || err.message).trim().split('\n').pop())) : resolve()));
+  });
+  res.json({ link: `${base}/event/${slug}`, image: `/api/guest/qr-files/${slug}.png?v=${Date.now()}` });
+}));
+app.use('/api/guest/qr-files', express.static(GUEST_QR_DIR, { fallthrough: false }));
+
+// React app: every non-API path returns index.html and React Router picks the page
+app.get(/^\/(?!api\/).*/, (_req, res) => {
+  const index = path.join(CLIENT_DIST, 'index.html');
+  if (fs.existsSync(index)) return res.sendFile(index);
+  res.status(503).send('React app not built yet. Run "npm run build" in the web folder.');
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`Photo Sorter web app: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`Python for pipeline steps: ${PYTHON}`);
+  // load the face models now, so the first "Search by face" does not wait for them
+  setTimeout(() => {
+    faceWorker ??= startFaceWorker();
+    faceWorker.ready.then(() => console.log('Face search ready')).catch(() => {});
+  }, 1000);
+});

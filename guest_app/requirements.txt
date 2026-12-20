@@ -1,0 +1,11 @@
+# Extra libraries for the guest app, installed into the SAME venv as ai/ (ai\venv).
+# psycopg2 is already there (ai/requirements.txt) and is reused through ai/.
+fastapi>=0.115
+uvicorn>=0.32
+python-multipart>=0.0.18
+# same version as ai/requirements.txt, so installing this never changes it for ai/
+python-dotenv==1.0.1
+# draws the QR code of an event link (guest_app/make_qr.py)
+qrcode>=7.4
+# opens iPhone HEIC/HEIF photos (Pillow itself handles JPEG, PNG, WEBP, AVIF, GIF, BMP, TIFF)
+pillow-heif>=0.18

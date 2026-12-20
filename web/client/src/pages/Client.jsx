@@ -1,0 +1,227 @@
+import { useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { api, deleteClient, fmtBytes, fmtDay, fmtNum, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
+import Icon from '../components/Icon.jsx';
+import Loader from '../components/Loader.jsx';
+import PeopleGrid from '../components/PeopleGrid.jsx';
+import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
+import { useJob } from '../jobs.jsx';
+
+export default function ClientPage() {
+  const { id } = useParams();
+  const [params, setParams] = useSearchParams();
+  const tab = params.get('tab') || 'events';
+  const { job, finished, openExport } = useJob();
+  const [changed, setChanged] = useState(0);
+  const client = useApi(`/api/clients/${id}`, `${finished}-${changed}`);
+  const navigate = useNavigate();
+  const reload = () => setChanged((n) => n + 1);
+
+  const exportFolder = async () => {
+    try {
+      await api(`/api/clients/${id}/export`, { method: 'POST' });
+      openExport();
+    } catch (e) {
+      alert(e.message);
+    }
+  };
+
+  const remove = async (c) => {
+    if (await deleteClient(c)) navigate('/');
+  };
+
+  const busy = job.running && job.clientId === Number(id);
+
+  return (
+    <Loader state={client}>
+      {(c) => {
+        const imported = c.photos + c.backups;
+        const tabs = [
+          ['events', 'Events', c.events.length],
+          ['people', 'People', c.people],
+          ['duplicates', 'Duplicates', c.dup_groups],
+        ];
+        return (
+          <>
+            <div className="crumbs"><Link to="/">Clients</Link> › {c.name}</div>
+            <div className="page-head">
+              <div>
+                <h1>{c.name}</h1>
+                <p className="sub">
+                  {fmtNum(imported)} photos imported, {fmtNum(c.photos)} kept, {plural(c.backups, 'duplicate')} in backup
+                </p>
+              </div>
+              <div className="head-actions">
+                <button className="btn danger big" disabled={busy} title="Delete this client (original photos are kept)" onClick={() => remove(c)}><Icon name="trash" size={17} /> Delete</button>
+                <button className="btn green big" disabled={job.running} onClick={exportFolder}
+                  title={job.running ? `Wait for "${job.title}" to finish` : `Build ${c.sortedPath}`}>
+                  <Icon name="download" size={17} /> Export sorted folder
+                </button>
+              </div>
+            </div>
+
+            {busy && job.kind === 'import' && (
+              <div className="notice">Still sorting this client ({job.percent}%, {job.steps[job.stepIndex]?.label.toLowerCase()}). This page updates when it is done.</div>
+            )}
+
+            <div className="tabs" role="tablist">
+              {tabs.map(([key, label, n]) => (
+                <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''}
+                  onClick={() => setParams(key === 'events' ? {} : { tab: key }, { replace: true })}>
+                  {label} <span className="count">{fmtNum(n)}</span>
+                </button>
+              ))}
+            </div>
+
+            {tab === 'events' && <EventsTab client={c} onChanged={reload} />}
+            {tab === 'people' && <PeopleTab clientId={c.id} refresh={finished} />}
+            {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
+          </>
+        );
+      }}
+    </Loader>
+  );
+}
+
+// ---------- events: a row of thumbnails per event ----------
+
+function EventsTab({ client, onChanged }) {
+  const [open, setOpen] = useState(null); // { photos, index }
+  const rows = [
+    ...client.events.map((e) => ({ ...e, to: `/event/${e.id}` })),
+    ...(client.noEvent.photos ? [{ id: 'none', label: null, noDate: true, photos: client.noEvent.photos, samples: client.noEvent.samples, to: `/client/${client.id}/undated` }] : []),
+  ];
+  const sameLabel = (label) => client.events.filter((e) => e.label === label).length > 1;
+
+  if (!rows.length) return <div className="empty">No photos yet.</div>;
+  return (
+    <div className="events">
+      {rows.map((e) => {
+        const photos = e.samples.map((pid) => ({ id: pid }));
+        const more = e.photos - e.samples.length;
+        return (
+          <section key={e.id} className="event-row">
+            <div className="event-head">
+              <span className={`chip tone-${e.noDate ? 'grey' : labelTone(e.label)}`}>{e.noDate ? 'No date' : labelText(e.label)}</span>
+              <span className="muted">{plural(e.photos, 'photo')}{!e.noDate && e.started_at && (sameLabel(e.label) || !e.label) ? ` · ${fmtDay(e.started_at)}` : ''}</span>
+              <Link className="open-link" to={e.to}>Open <Icon name="chevron" size={14} /></Link>
+            </div>
+            <div className="event-strip">
+              {e.samples.map((pid, i) => <Thumb key={pid} id={pid} onClick={() => setOpen({ photos, index: i })} />)}
+              {more > 0 && <Link className="thumb more" to={e.to}>+{fmtNum(more)}</Link>}
+            </div>
+          </section>
+        );
+      })}
+      {open && (
+        <Lightbox photos={open.photos} index={open.index} onIndex={(index) => setOpen((o) => ({ ...o, index }))}
+          onClose={() => setOpen(null)} onChanged={onChanged} />
+      )}
+    </div>
+  );
+}
+
+// ---------- people ----------
+
+function PeopleTab({ clientId, refresh }) {
+  const people = useApi(`/api/people?client=${clientId}`, refresh);
+  return (
+    <Loader state={people}>
+      {(list) => <PeopleGrid people={list} empty="No faces found in this client's photos." />}
+    </Loader>
+  );
+}
+
+// ---------- duplicates: review one group at a time ----------
+
+function DuplicatesTab({ clientId, onChanged }) {
+  const groups = useApi(`/api/duplicates?client=${clientId}`);
+  const [done, setDone] = useState({}); // group_id -> 'leaving' | 'gone'
+
+  return (
+    <Loader state={groups}>
+      {(list) => {
+        const left = list.filter((g) => done[g.group_id] !== 'gone');
+        const finish = (g) => {
+          setDone((d) => ({ ...d, [g.group_id]: 'leaving' }));
+          setTimeout(() => setDone((d) => ({ ...d, [g.group_id]: 'gone' })), 350);
+          onChanged();
+        };
+        if (!left.length) {
+          return (
+            <div className="empty-state">
+              <div className="ok-dot"><Icon name="check" size={22} /></div>
+              <b>{list.length ? 'All duplicates reviewed' : 'No duplicates found'}</b>
+              <span className="muted">Moved files are in the duplicates_backup folder, never deleted.</span>
+            </div>
+          );
+        }
+        return (
+          <div className="dups">
+            {list.map((g, i) => done[g.group_id] !== 'gone' && (
+              <DuplicateGroup key={g.group_id} group={g} n={i + 1} of={list.length} leaving={done[g.group_id] === 'leaving'}
+                active={g.group_id === left[0].group_id} onDone={() => finish(g)} />
+            ))}
+          </div>
+        );
+      }}
+    </Loader>
+  );
+}
+
+function describe(group, picked) {
+  if (group.exact) return 'Exact copy of the same file.';
+  const s = group.seconds_apart;
+  const when = s === null ? '' : s === 0 ? ', taken in the same second' : `, taken ${s < 10 ? s.toFixed(1).replace(/\.0$/, '') : Math.round(s)} second${s === 1 ? '' : 's'} apart`;
+  return `Almost the same photo${when}. ${picked ? 'You picked which one to keep.' : 'The larger file is kept.'}`;
+}
+
+function DuplicateGroup({ group, n, of, active, leaving, onDone }) {
+  const [keep, setKeep] = useState(group.members[0].id);
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState(null);
+
+  const resolve = async (choice) => {
+    setBusy(true);
+    try {
+      const r = await api(`/api/duplicates/${group.group_id}/resolve`, { method: 'POST', body: { keep: choice } });
+      if (r.error) alert(r.error);
+      onDone();
+    } catch (e) {
+      alert(e.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={`dup-card ${active ? '' : 'later'} ${leaving ? 'leaving' : ''}`}>
+      <div className="dup-photos">
+        {group.members.map((m, i) => {
+          const kept = m.id === keep;
+          return (
+            <figure key={m.id} className={`dup-photo ${kept ? 'kept' : ''}`}>
+              <button className="dup-img" style={{ backgroundImage: `url(${previewUrl(m.id)})` }}
+                title={kept ? 'Kept' : 'Click to keep this one instead'} onClick={() => setKeep(m.id)}
+                onDoubleClick={() => setView(i)} />
+              <figcaption>
+                <span className="muted">{m.name}, {fmtBytes(m.file_size)}</span>
+                <span className={`badge ${kept ? 'green' : 'red'}`}>{kept ? 'Keep' : 'Move to backup'}</span>
+              </figcaption>
+            </figure>
+          );
+        })}
+      </div>
+      <div className="dup-side">
+        <div className="dup-title">Group {n} of {of}</div>
+        <p className="muted">{describe(group, keep !== group.members[0].id)}</p>
+        <div className="dup-actions">
+          <button className="btn" disabled={busy} onClick={() => resolve('all')}>{group.members.length > 2 ? 'Keep all' : 'Keep both'}</button>
+          <button className="btn primary" disabled={busy} onClick={() => resolve(keep)}>Confirm</button>
+        </div>
+      </div>
+      {view !== null && (
+        <Lightbox photos={group.members} index={view} onIndex={setView} onClose={() => setView(null)} />
+      )}
+    </div>
+  );
+}

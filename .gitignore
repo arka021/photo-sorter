@@ -1,0 +1,37 @@
+# ---- secrets and local settings ----
+.env
+.env.*
+app-settings.json
+.claude/settings.local.json
+
+# ---- installed / built (made again with pip install, npm install, npm run build) ----
+ai/venv/
+**/__pycache__/
+*.pyc
+web/node_modules/
+web/client/node_modules/
+web/client/dist/
+
+# ---- client photos and everything made from them (never upload) ----
+previews/
+sorted/
+duplicates_backup/
+reels/
+templates/
+favorites/
+reel-uploads/
+
+# ---- guest app: selfies, QR codes with live links, backups ----
+guest_app/tmp_selfies/
+guest_app/qr/
+guest_app/secrets/
+backups/
+*.dump
+
+# ---- old copies, big videos, OS files ----
+backup-before-redesign/
+*.mp4
+*.mov
+Thumbs.db
+desktop.ini
+.DS_Store
