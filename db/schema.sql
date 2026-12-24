@@ -63,3 +63,12 @@ CREATE TABLE IF NOT EXISTS duplicate_backups (
     file_size     BIGINT,
     moved_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Non-destructive Auto Edit outputs: originals are never changed.
+CREATE TABLE IF NOT EXISTS photo_edits (
+    photo_id    INT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    params      JSONB NOT NULL,
+    preset      TEXT,
+    output_path TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
