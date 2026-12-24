@@ -4,7 +4,7 @@ import { api, deleteClient, fmtBytes, fmtDay, fmtNum, labelText, labelTone, plur
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
 import PeopleGrid from '../components/PeopleGrid.jsx';
-import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
+import { Lightbox, PagedPhotos, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
 
 export default function ClientPage() {
@@ -40,6 +40,7 @@ export default function ClientPage() {
           ['events', 'Events', c.events.length],
           ['people', 'People', c.people],
           ['duplicates', 'Duplicates', c.dup_groups],
+          ['edited', 'Edited', c.edited || 0],
         ];
         return (
           <>
@@ -76,11 +77,16 @@ export default function ClientPage() {
             {tab === 'events' && <EventsTab client={c} onChanged={reload} />}
             {tab === 'people' && <PeopleTab clientId={c.id} refresh={finished} />}
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
+            {tab === 'edited' && <PagedEdited clientId={c.id} />}
           </>
         );
       }}
     </Loader>
   );
+}
+
+function PagedEdited({ clientId }) {
+  return <PagedPhotos query={{ client: clientId, edited: 1 }} />;
 }
 
 // ---------- events: a row of thumbnails per event ----------

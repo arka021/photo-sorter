@@ -13,7 +13,7 @@ export function JobProvider({ children }) {
   const [job, setJob] = useState({ running: false, steps: [] });
   const [log, setLog] = useState([]);
   const [finished, setFinished] = useState(0);
-  const [dialog, setDialog] = useState(null); // 'import' | 'export' | null
+  const [dialog, setDialog] = useState(null); // 'import' | 'export' | 'auto-edit' | null
 
   useEffect(() => {
     const es = new EventSource('/api/pipeline/stream');
@@ -36,14 +36,32 @@ export function JobProvider({ children }) {
 
   const openImport = useCallback(() => setDialog('import'), []);
   const openExport = useCallback(() => setDialog('export'), []);
+  const openAutoEdit = useCallback(() => setDialog('auto-edit'), []);
   const close = useCallback(() => setDialog(null), []);
 
   return (
-    <JobContext.Provider value={{ job, log, finished, openImport, openExport }}>
+    <JobContext.Provider value={{ job, log, finished, openImport, openExport, openAutoEdit }}>
       {children}
       {dialog === 'import' && <ImportDialog job={job} onClose={close} />}
       {dialog === 'export' && <ExportDialog job={job} onClose={close} />}
+      {dialog === 'auto-edit' && <AutoEditDialog job={job} onClose={close} />}
     </JobContext.Provider>
+  );
+}
+
+function AutoEditDialog({ job, onClose }) {
+  const watching = job.kind === 'auto-edit';
+  return (
+    <Modal onClose={onClose}>
+      <div className="modal-head">Auto editing selected photos</div>
+      {watching ? (
+        <>
+          <div className="progress"><span style={{ width: `${job.percent || 0}%` }} /></div>
+          <p className="muted">{job.running ? `${job.step || 'Working'} (${job.percent || 0}%)` : (job.exitCode === 0 ? 'Finished.' : (job.error || 'Finished.'))}</p>
+        </>
+      ) : <p className="muted">Waiting for the job to start…</p>}
+      <div className="modal-actions"><button className="btn" onClick={onClose}>Close</button></div>
+    </Modal>
   );
 }
 

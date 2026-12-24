@@ -57,6 +57,12 @@ async function db() {
       backup_path TEXT NOT NULL,
       file_size BIGINT,
       moved_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_edits (
+      photo_id INT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+      params JSONB NOT NULL,
+      preset TEXT,
+      output_path TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
     schemaReady = true;
   }
   return pool;
@@ -146,7 +152,8 @@ app.get('/api/clients', wrap(async (_req, res) => {
            ${DUP_GROUPS_OF_CLIENT} AS dup_groups,
            (SELECT array_agg(id) FROM (SELECT p.id FROM photos p
               WHERE p.client_id = c.id AND p.preview_path IS NOT NULL
-              ORDER BY md5(p.id::text) LIMIT 3) s) AS covers
+              ORDER BY md5(p.id::text) LIMIT 3) s) AS covers,
+           (SELECT count(*) FROM photo_edits pe JOIN photos p ON p.id = pe.photo_id WHERE p.client_id = c.id)::int AS edited
     FROM clients c ORDER BY c.id DESC`);
   res.json(rows.map((c) => ({ ...c, covers: c.covers || [], exported: fs.existsSync(sortedDirOf(c.name)) })));
 }));
@@ -160,7 +167,8 @@ app.get('/api/clients/:id', wrap(async (req, res) => {
            (SELECT count(*) FROM duplicate_backups b WHERE b.client_id = c.id)::int AS backups,
            ${DUP_GROUPS_OF_CLIENT} AS dup_groups,
            (SELECT count(DISTINCT f.person_cluster) FROM faces f JOIN photos p ON p.id = f.photo_id
-             WHERE p.client_id = c.id)::int AS people
+             WHERE p.client_id = c.id)::int AS people,
+           (SELECT count(*) FROM photo_edits pe JOIN photos p ON p.id = pe.photo_id WHERE p.client_id = c.id)::int AS edited
     FROM clients c WHERE c.id = $1`, [id])).rows[0];
   if (!client) throw new HttpError(404, 'Client not found');
   const events = (await pool.query(`
@@ -266,6 +274,7 @@ app.get('/api/photos', wrap(async (req, res) => {
   if (req.query.person) add('p.id IN (SELECT photo_id FROM faces WHERE person_cluster = ?)', int(req.query.person));
   if (req.query.label) add('p.event_id IN (SELECT id FROM events WHERE label = ?)', String(req.query.label));
   if (req.query.q) add('p.path ILIKE ?', `%${req.query.q}%`);
+  if (req.query.edited === '1') where.push('EXISTS (SELECT 1 FROM photo_edits pe WHERE pe.photo_id = p.id)');
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const limit = Math.min(int(req.query.limit) || 120, 500);
   const offset = int(req.query.offset) || 0;
@@ -274,7 +283,8 @@ app.get('/api/photos', wrap(async (req, res) => {
   const total = (await pool.query(`SELECT count(*)::int AS n FROM photos p ${whereSql}`, params)).rows[0].n;
   const { rows } = await pool.query(`
     SELECT p.id, p.path, p.taken_at, p.width, p.height, p.file_size, p.event_id,
-           p.preview_path IS NOT NULL AS has_preview
+           p.preview_path IS NOT NULL AS has_preview,
+           EXISTS (SELECT 1 FROM photo_edits pe WHERE pe.photo_id = p.id) AS has_edit
     FROM photos p ${whereSql}
     ORDER BY p.taken_at NULLS LAST, p.id
     LIMIT ${limit} OFFSET ${offset}`, params);
@@ -288,11 +298,13 @@ app.get('/api/photos/:id', wrap(async (req, res) => {
     SELECT p.id, p.path, p.file_size, p.width, p.height, p.taken_at, p.camera_make, p.camera_model,
            p.preview_path IS NOT NULL AS has_preview,
            p.client_id, c.name AS client_name, p.event_id, e.label AS event_label,
-           d.group_id AS duplicate_group
+           d.group_id AS duplicate_group,
+           pe.params AS edit_params, pe.preset AS edit_preset, pe.output_path AS edit_output_path
     FROM photos p
     LEFT JOIN clients c ON c.id = p.client_id
     LEFT JOIN events e ON e.id = p.event_id
     LEFT JOIN duplicates d ON d.photo_id = p.id
+    LEFT JOIN photo_edits pe ON pe.photo_id = p.id
     WHERE p.id = $1`, [id])).rows[0];
   if (!photo) throw new HttpError(404, 'Photo not found');
   const faces = (await pool.query(`
@@ -400,6 +412,12 @@ app.post('/api/photos/:id/reveal', wrap(async (req, res) => {
     WHERE p.id = $1`, [int(req.params.id)]);
   const photo = rows[0];
   if (!photo) throw new HttpError(404, 'Photo not found');
+  if (req.body?.where === 'edited') {
+    const edit = (await (await db()).query('SELECT output_path FROM photo_edits WHERE photo_id=$1', [int(req.params.id)])).rows[0];
+    if (!edit?.output_path || !fs.existsSync(edit.output_path)) throw new HttpError(404, 'No edited file found');
+    reveal(edit.output_path, true);
+    return res.json({ ok: true, path: edit.output_path });
+  }
   if (req.body?.where === 'sorted') {
     const target = sortedPlace(photo);
     if (!target) throw new HttpError(404, 'The sorted folder is not built yet. Click "Export sorted folder" on the client page first.');
@@ -1235,7 +1253,7 @@ app.get('/api/clients/:id/reel-sources', wrap(async (req, res) => {
 // templates/<id>/demo.<ext> (the uploaded video), meta.json (name), and from
 // ai/analyze_template.py: template.json (length, cuts, shots), audio.m4a (preview only), thumb.jpg
 
-const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.3gp']);
+const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.3gp']);
 function readTemplate(id) {
   if (!/^[\w-]{1,40}$/.test(id)) return null;
   const dir = path.join(TEMPLATES_DIR, id);
@@ -1427,7 +1445,7 @@ async function reelItems(pool, items) {
   const found = new Set((await pool.query('SELECT id FROM photos WHERE id = ANY($1)', [ids])).rows.map((r) => r.id));
   return items.map((x) => {
     if (x?.photo) {
-      if (!found.has(int(x.photo))) throw new HttpError(400, 'A photo of this reel no longer exists');
+      if (!found.has(int(x.photo))) throw new HttpError(404, 'A photo of this reel no longer exists');
       return { photo: int(x.photo) };
     }
     if (x?.frame) { // a picture from a demo reel: "<demo id>/<NN>.jpg"
@@ -1654,3 +1672,114 @@ app.listen(PORT, HOST, () => {
     faceWorker.ready.then(() => console.log('Face search ready')).catch(() => {});
   }, 1000);
 });
+
+// ---------- Auto Edit (selected photos only; originals are never modified) ----------
+function selectedPhotoIds(body, requiredId = null) {
+  if (!Array.isArray(body?.photoIds) || !body.photoIds.length) return null;
+  const ids = [...new Set(body.photoIds.map(int).filter(Boolean))].slice(0, 50);
+  if (!ids.length || (requiredId && !ids.includes(requiredId))) return null;
+  return ids;
+}
+
+let previewWorker = null;
+const previewWaiters = [];
+function getPreviewWorker() {
+  if (previewWorker) return previewWorker;
+  const proc = spawn(PYTHON, ['auto_edit.py', '--worker'], {
+    cwd: AI_DIR, env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }, windowsHide: true,
+  });
+  let buffer = '';
+  proc.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    for (;;) {
+      const end = buffer.indexOf('\n');
+      if (end < 0) break;
+      const line = buffer.slice(0, end).trim();
+      buffer = buffer.slice(end + 1);
+      if (!line) continue;
+      const waiter = previewWaiters.shift();
+      if (!waiter) continue;
+      try {
+        const data = JSON.parse(line);
+        data.error ? waiter.reject(new Error(data.error)) : waiter.resolve(data);
+      } catch (e) { waiter.reject(e); }
+    }
+  });
+  proc.stderr.on('data', () => {});
+  proc.on('exit', () => { previewWorker = null; });
+  previewWorker = proc;
+  return proc;
+}
+
+function runPreviewWorker(photoId, params) {
+  return new Promise((resolve, reject) => {
+    previewWaiters.push({ resolve, reject });
+    getPreviewWorker().stdin.write(JSON.stringify({ photoId, params }) + '\n');
+  });
+}
+
+function runAutoEdit(args, binary = false) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(PYTHON, ['auto_edit.py', ...args], {
+      cwd: AI_DIR, env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }, windowsHide: true,
+    });
+    const chunks = [];
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    proc.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code !== 0) return reject(new Error(stderr.trim() || `Auto Edit failed (exit ${code})`));
+      const output = Buffer.concat(chunks);
+      if (binary) return resolve(output);
+      try { resolve(JSON.parse(output.toString('utf8'))); }
+      catch (e) { reject(new Error(stderr.trim() || output.toString('utf8') || 'Invalid Auto Edit response')); }
+    });
+  });
+}
+
+app.post('/api/photos/:id/auto-edit', wrap(async (req, res) => {
+  const id = int(req.params.id);
+  if (!selectedPhotoIds(req.body, id)) throw new HttpError(400, 'photoIds must explicitly select this photo');
+  const data = await runAutoEdit([String(id), '--dry-run', ...(req.body?.preset ? ['--preset', String(req.body.preset)] : [])]);
+  if (data.error) throw new HttpError(404, data.error);
+  res.json(data);
+}));
+
+app.post('/api/photos/:id/edit-preview', wrap(async (req, res) => {
+  const id = int(req.params.id);
+  if (!selectedPhotoIds(req.body, id)) throw new HttpError(400, 'photoIds must explicitly select this photo');
+  const params = req.body?.params;
+  if (!params || typeof params !== 'object') throw new HttpError(400, 'Edit parameters are required');
+  const result = await runPreviewWorker(id, params);
+  const png = Buffer.from(result.png, 'base64');
+  res.set('Content-Type', 'image/png');
+  res.set('Cache-Control', 'no-store');
+  res.send(png);
+}));
+
+app.post('/api/photos/:id/edit-save', wrap(async (req, res) => {
+  const id = int(req.params.id);
+  if (!selectedPhotoIds(req.body, id)) throw new HttpError(400, 'photoIds must explicitly select this photo');
+  const params = req.body?.params;
+  if (!params || typeof params !== 'object') throw new HttpError(400, 'Edit parameters are required');
+  const args = [String(id), '--params-json', JSON.stringify(params)];
+  if (req.body?.xmp) args.push('--xmp');
+  const data = await runAutoEdit(args);
+  if (data.error) throw new HttpError(404, data.error);
+  res.json(data);
+}));
+
+app.post('/api/edit-selected', wrap(async (req, res) => {
+  const ids = selectedPhotoIds(req.body);
+  if (!ids) throw new HttpError(400, 'photoIds must explicitly select 1 to 50 photos');
+  const preset = String(req.body?.preset || '').trim().slice(0, 40);
+  startJob(
+    { kind: 'auto-edit', title: `Auto editing ${ids.length} selected photo${ids.length === 1 ? '' : 's'}` },
+    ids.map((id) => ({
+      id: `edit-${id}`, label: `Editing photo ${id}`,
+      args: ['auto_edit.py', String(id), ...(preset ? ['--preset', preset] : [])],
+    })),
+  );
+  res.json(jobStatus());
+}));

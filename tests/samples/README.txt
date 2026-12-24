@@ -1,0 +1,1 @@
+Synthetic test images generated locally. Replace/add real licensed samples for final quality review.
