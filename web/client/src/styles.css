@@ -839,4 +839,5 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .similar-stats .grow { flex: 1; }
 .review-card.suggested { border-style: dashed; background: transparent; }
 .event-row.similar-open .event-head b { color: var(--amber); }
-.guard-note { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background: var(--amber-soft); color: var(--amber); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.keep-warn { margin: 12px 0; display: grid; gap: 6px; }
+.file-reasons { margin: 4px 0; padding-left: 20px; max-height: 180px; overflow: auto; font-size: 13.5px; }

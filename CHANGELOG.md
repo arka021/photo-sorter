@@ -20,8 +20,12 @@ Versions follow [Semantic Versioning](https://semver.org).
   group shows its photo count and whether a best photo is selected. The app's own suggestion is shown as
   **Suggested** and counts only after **Accept** (or **Select all best photos**, which accepts every suggestion).
 - **Keep all best photos** (enabled once every group has a selected best photo, else it shows how many groups are
-  left) moves the other photos of the groups to Backup > Similar after one confirmation. A photo that is the only
-  photo of a person in its group stays. A file that cannot be moved stays in place and is named.
+  left) moves **every** other photo of the groups to Backup > Similar after one confirmation, so
+  photos in groups − best photos = photos moved = the Backup > Similar count. The confirm box shows that sum,
+  how many people will have no photo left (with **View these photos first**), and which files cannot be moved
+  now and why (drive not connected, folder missing). After the move a summary lists planned / moved / not moved,
+  each file that stayed in place with its reason (e.g. open in another program), and the new Backup count.
+  The earlier rule that kept "the only photo of a person in a group" is removed.
 - (replaced by Keep all best photos) Move the rest to Backup on the Similar tab: after confirming the count, every photo that is not the best of
   its group is moved (never deleted) to `backup/similar/`, RAW companions with it.
 - **Backup tab** with a **Similar** folder, group by group, and **Restore**: the file goes back to its original

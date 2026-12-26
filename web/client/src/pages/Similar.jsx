@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, fmtDate, fmtNum, plural, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import FaceCrop from '../components/FaceCrop.jsx';
+import Modal from '../components/Modal.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 
 // Similar photos (burst shots) of one client. Photos stay in capture-time order: choosing the
@@ -33,27 +34,11 @@ const selected = (g) => g.members.some((m) => m.picked_best);
 export const bestPhotos = ({ groups, singles }) => [...groups.flatMap(bestOf), ...singles].sort(byTime);
 
 // What "Keep all best photos" does (same rule as keepPlan() in web/server.js): the best photos
-// stay; a photo that is not best also stays when it shows a person who is on none of the photos
-// staying in its group (the one with the highest score); every other photo moves.
+// stay, every other photo of the groups moves. So: photos in groups - best photos = photos to move.
 export function keepPlan(groups) {
-  const keep = [];
-  const guarded = new Map(); // photo id -> people it is kept for
-  const move = [];
-  for (const g of groups) {
-    const best = bestOf(g);
-    keep.push(...best);
-    const seen = new Set(best.flatMap((m) => m.people || []));
-    const others = g.members.filter((m) => !best.includes(m))
-      .sort((a, b) => (b.best_score ?? -1) - (a.best_score ?? -1) || a.id - b.id);
-    for (const m of others) {
-      const missing = (m.people || []).filter((c) => !seen.has(c));
-      if (missing.length) {
-        guarded.set(m.id, missing);
-        missing.forEach((c) => seen.add(c));
-      } else move.push(m);
-    }
-  }
-  return { keep, guarded, move };
+  const keep = groups.flatMap(bestOf);
+  const move = groups.flatMap((g) => g.members.filter((m) => !m.best));
+  return { keep, move };
 }
 
 export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup }) {
@@ -62,6 +47,8 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
   const [open, setOpen] = useState(null); // { photos, index }
   const [busy, setBusy] = useState(false);
   const [onlyBest, setOnlyBest] = useState(false); // "Select all best photos": the others are hidden
+  const [ask, setAsk] = useState(null); // the confirm box: the server's plan (numbers, missing files, people)
+  const [result, setResult] = useState(null); // what the last move did
   // the groups as shown; a choice changes them here at once (counts too), the reload only confirms it
   const [groups, setGroups] = useState(data.groups);
   useEffect(() => setGroups(data.groups), [data.groups]);
@@ -72,11 +59,11 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
   const picked = groups.reduce((n, g) => n + g.members.filter((m) => m.picked_best).length, 0);
   const left = groups.filter((g) => !selected(g)).length;
   const plan = keepPlan(groups);
-  // "Kept for a person": the groups with a photo that stays only because of someone's face
-  const keptGroups = groups.filter((g) => g.members.some((m) => plan.guarded.has(m.id)));
-  const list = view === 'groups' ? groups : view === 'kept' ? keptGroups : best;
+  // "No photo left": the people whose every photo would go to the backup (from the confirm box)
+  const lost = ask?.lostPeople || [];
+  const list = view === 'groups' ? groups : view === 'lost' ? lost : best;
   const shown = list.slice(0, count);
-  const show = (next) => { setView(next); setCount(PAGE[next]); };
+  const show = (next) => { setView(next); setCount(PAGE[next] || 50); };
   const nameOf = (c) => people[c] || `Person ${c}`;
 
   // "Make best" / "Also best" / "Not best" / "Accept" / "Use score instead": badges change in place
@@ -133,25 +120,31 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
     }
   };
 
-  // the only action here that moves files
+  // step 1: ask the server what would happen (numbers, files it cannot reach, people left with no photo)
   const keepAllBest = async () => {
     if (left || !plan.move.length) return;
-    const extra = plan.guarded.size
-      ? `\n\n${plural(plan.guarded.size, 'other photo')} also ${plan.guarded.size === 1 ? 'stays' : 'stay'}: ${plan.guarded.size === 1 ? 'it is' : 'each is'} the only photo of someone in its group.`
-      : '';
-    const ok = window.confirm(
-      `Keep ${plural(plan.keep.length, 'best photo')} and move ${plural(plan.move.length, 'photo')} to Backup > Similar?${extra}\n\n`
-      + 'The files are moved to backup/similar/, never deleted. Each one can be put back with Restore on the Backup tab.',
-    );
-    if (!ok) return;
     setBusy(true);
     try {
-      const r = await api('/api/similar/backup', { method: 'POST', body: { client: Number(clientId), count: plan.move.length, confirm: true } });
-      if (r.skipped?.length) {
-        alert(`${plural(r.moved, 'photo')} moved to Backup > Similar.\n\n${plural(r.skipped.length, 'photo')} could not be moved and ${r.skipped.length === 1 ? 'is' : 'are'} still in place:\n`
-          + `${r.skipped.slice(0, 15).join('\n')}${r.skipped.length > 15 ? `\n… and ${r.skipped.length - 15} more` : ''}`);
-      }
+      const p = await api(`/api/similar/plan?client=${clientId}`);
+      if (p.move !== plan.move.length) onChanged(); // the page was out of date; the box shows the server's numbers
+      setAsk(p);
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // step 2, after the confirm box: the only action here that moves files
+  const moveNow = async () => {
+    const count = ask.move;
+    setBusy(true);
+    try {
+      const r = await api('/api/similar/backup', { method: 'POST', body: { client: Number(clientId), count, confirm: true } });
+      setResult(r);
+      setAsk(null);
       setOnlyBest(false);
+      if (view === 'lost') show('groups');
     } catch (e) {
       alert(e.message);
     } finally {
@@ -183,7 +176,7 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
           <span className="muted small keep-note">
             {left > 0 ? `Select a best photo in ${plural(left, 'more group')} first`
               : plan.move.length
-                ? `Keeps ${fmtNum(plan.keep.length + plan.guarded.size)} (${fmtNum(plan.keep.length)} best + ${fmtNum(plan.guarded.size)} for a person) · moves ${fmtNum(plan.move.length)}`
+                ? `${fmtNum(inGroups)} in groups − ${fmtNum(plan.keep.length)} best = ${fmtNum(plan.move.length)} to move`
                 : 'Nothing left to move'}
           </span>
         </div>
@@ -192,7 +185,7 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
       <div className="review-bar">
         <div className="seg">
           {[['groups', 'Similar groups', groups.length], ['best', 'Best photos', best.length],
-            ...(plan.guarded.size ? [['kept', 'Kept for a person', plan.guarded.size]] : [])].map(([key, label, n]) => (
+            ...(view === 'lost' ? [['lost', 'No photo left', lost.length]] : [])].map(([key, label, n]) => (
             <button key={key} className={view === key ? 'on' : ''} aria-pressed={view === key} onClick={() => show(key)}>
               {label} <span className="count">{fmtNum(n)}</span>
             </button>
@@ -200,10 +193,11 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
         </div>
         <span className="muted small view-hint">
           {view === 'groups' ? 'Photos taken within a few seconds that look alike'
-            : view === 'kept' ? 'Not best, but kept: the face shown is on no best photo of its group'
+            : view === 'lost' ? 'People whose every photo would move to Backup > Similar'
               : 'The best of each group, and photos with nothing similar'}
         </span>
         <span className="grow" />
+        {view === 'lost' && ask && <button className="btn primary" onClick={() => show('groups')}>Back to the question</button>}
         {view === 'groups' && groups.length > 0 && (onlyBest
           ? <button className="btn" onClick={() => setOnlyBest(false)}>Show all</button>
           : <button className="btn" disabled={busy} onClick={selectAllBest}><Icon name="check" size={16} /> Select all best photos</button>)}
@@ -229,11 +223,31 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
         </div>
       )}
 
-      {(view === 'groups' || view === 'kept') && shown.length > 0 && (
+      {view === 'lost' && shown.length > 0 && (
+        <div className="events">
+          {shown.map((person) => (
+            <section key={person.cluster} className="event-row">
+              <div className="event-head">
+                <FaceCrop photoId={person.photos[0].id} bbox={person.photos[0].bbox} size={40} title={person.name} />
+                <b>{person.name}</b>
+                <span className="muted">{person.photos.length === 1 ? 'Their only photo would move' : `All ${person.photos.length} of their photos would move`}</span>
+              </div>
+              <div className="review-grid">
+                {person.photos.map((ph, i) => (
+                  <figure key={`${ph.id}-${i}`} className="review-card">
+                    <Thumb id={ph.id} onClick={() => setOpen({ photos: person.photos, index: i })} />
+                  </figure>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {view === 'groups' && shown.length > 0 && (
         <div className="events">
           {shown.map((g) => (
-            <SimilarGroup key={g.group_id} members={g.members} onlyBest={onlyBest && view === 'groups'} busy={busy}
-              guarded={plan.guarded} nameOf={nameOf}
+            <SimilarGroup key={g.group_id} members={g.members} onlyBest={onlyBest} busy={busy}
               onChoose={(body) => choose(g, body)}
               onOpen={(index) => setOpen({ photos: g.members, index })} />
           ))}
@@ -248,6 +262,11 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
       {list.length > count && (
         <div className="pager"><button className="btn" onClick={() => setCount(count + PAGE[view])}>Show more ({fmtNum(list.length - count)} left)</button></div>
       )}
+      {ask && view !== 'lost' && (
+        <KeepDialog plan={ask} busy={busy} onCancel={() => setAsk(null)} onMove={moveNow}
+          onViewLost={() => { show('lost'); }} />
+      )}
+      {result && <MovedDialog result={result} onClose={() => setResult(null)} />}
       {open && (
         <Lightbox photos={open.photos} index={open.index} onIndex={(index) => setOpen((o) => ({ ...o, index }))} onClose={() => setOpen(null)} />
       )}
@@ -255,7 +274,7 @@ export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup })
   );
 }
 
-function SimilarGroup({ members, onlyBest, busy, guarded, nameOf, onChoose, onOpen }) {
+function SimilarGroup({ members, onlyBest, busy, onChoose, onOpen }) {
   const bests = members.filter((m) => m.best);
   const chosen = members.filter((m) => m.picked_best).length;
   return (
@@ -272,7 +291,7 @@ function SimilarGroup({ members, onlyBest, busy, guarded, nameOf, onChoose, onOp
         )}
       </div>
       <div className="review-grid">
-        {members.map((p, i) => ((onlyBest && !p.best && !guarded.has(p.id)) ? null : (
+        {members.map((p, i) => ((onlyBest && !p.best) ? null : (
           <figure key={p.id} className={`review-card ${p.best ? 'picked' : ''} ${p.best && !p.picked_best ? 'suggested' : ''}`}>
             <Thumb id={p.id} name={p.name} onClick={() => onOpen(i)} />
             <figcaption>
@@ -303,18 +322,81 @@ function SimilarGroup({ members, onlyBest, busy, guarded, nameOf, onChoose, onOp
                 </span>
               )}
             </figcaption>
-            {guarded.has(p.id) && (
-              <div className="guard-note small" title="Keep all best photos does not move it: this face was not found on any best photo of the group">
-                {guarded.get(p.id).map((c) => {
-                  const face = (p.faces || []).find((f) => f.c === c);
-                  return face ? <FaceCrop key={c} photoId={p.id} bbox={face.b} size={30} title={nameOf(c)} /> : null;
-                })}
-                <span>Stays: {guarded.get(p.id).map(nameOf).join(', ')} {guarded.get(p.id).length === 1 ? 'is' : 'are'} on no best photo here</span>
-              </div>
-            )}
           </figure>
         )))}
       </div>
     </section>
+  );
+}
+
+// a list of files with the reason each one cannot move
+function FileList({ files }) {
+  return (
+    <ul className="file-reasons">
+      {files.slice(0, 30).map((f) => <li key={f.id}><b>{f.name}</b> <span className="muted">— {f.reason}</span></li>)}
+      {files.length > 30 && <li className="muted">… and {fmtNum(files.length - 30)} more</li>}
+    </ul>
+  );
+}
+
+// reasons repeat (a whole drive missing): count them, e.g. "drive D: is not connected: 956 photos"
+const reasonCounts = (files) => Object.entries(files.reduce((o, f) => ({ ...o, [f.reason]: (o[f.reason] || 0) + 1 }), {}));
+
+// the one question before files move: the numbers, people left with no photo, files that cannot move
+function KeepDialog({ plan, busy, onCancel, onMove, onViewLost }) {
+  const people = plan.lostPeople.length;
+  const reachable = plan.move - plan.missing.length;
+  return (
+    <Modal onClose={busy ? null : onCancel} width={600}>
+      <div className="modal-head">
+        <div>
+          <h2>Keep {plural(plan.keep, 'best photo')} and move {plural(plan.move, 'photo')} to Backup &gt; Similar?</h2>
+          <p className="muted">{fmtNum(plan.inGroups)} photos in groups − {fmtNum(plan.keep)} best = {fmtNum(plan.move)} to move.
+            The files go to backup/similar/, never deleted; Restore on the Backup tab puts each one back.</p>
+        </div>
+      </div>
+      {people > 0 ? (
+        <div className="notice keep-warn">
+          <b>{plural(people, 'person', 'people')} will have no photo left</b> in this client: every photo of {people === 1 ? 'this person' : 'them'} is among the ones that move.
+          <div><button className="btn small-btn" onClick={onViewLost}>View these photos first</button></div>
+        </div>
+      ) : <p className="muted">Everyone in these photos still has at least one photo left.</p>}
+      {plan.missing.length > 0 && (
+        <div className="notice keep-warn">
+          <b>{plural(plan.missing.length, 'file')} cannot be moved now</b> and will stay in place:
+          <ul className="file-reasons">{reasonCounts(plan.missing).map(([r, n]) => <li key={r}>{r}: {plural(n, 'photo')}</li>)}</ul>
+          <details><summary className="small">Show the files</summary><FileList files={plan.missing} /></details>
+          {reachable > 0 ? <span className="small">{plural(reachable, 'photo')} can be moved now.</span>
+            : <span className="small">None of them can be moved now. Connect the drive and try again.</span>}
+        </div>
+      )}
+      <div className="modal-actions">
+        <button className="btn" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button className="btn primary" disabled={busy || reachable <= 0} onClick={onMove}>
+          {busy ? 'Moving…' : `Move ${plural(reachable, 'photo')}`}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+// after the move: what moved, what did not and why, and the Backup > Similar count
+function MovedDialog({ result, onClose }) {
+  return (
+    <Modal onClose={onClose} width={600}>
+      <div className="modal-head">
+        <div>
+          <h2>{plural(result.moved, 'photo')} moved to Backup &gt; Similar</h2>
+          <p className="muted">Planned {fmtNum(result.planned)} · moved {fmtNum(result.moved)} · not moved {fmtNum(result.skipped.length)} · Backup &gt; Similar now holds {fmtNum(result.backup)}</p>
+        </div>
+      </div>
+      {result.skipped.length > 0 && (
+        <div className="notice keep-warn">
+          <b>{plural(result.skipped.length, 'file')} could not be moved</b> and {result.skipped.length === 1 ? 'is' : 'are'} still in place:
+          <FileList files={result.skipped} />
+        </div>
+      )}
+      <div className="modal-actions"><button className="btn primary" onClick={onClose}>OK</button></div>
+    </Modal>
   );
 }

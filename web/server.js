@@ -1026,29 +1026,41 @@ async function similarPhotos(pool, client) {
 }
 const bestOfGroup = (g) => g.members.filter((m) => m.best);
 
-// "Keep all best photos": which photos of the groups stay and which go to Backup > Similar.
-// The best photos stay. A photo that is not best also stays when it shows a person who is on
-// none of the photos staying in its group (the photo with the highest score of that person),
-// so nobody disappears from a group. Same rule as keepPlan() in web/client/src/pages/Similar.jsx.
+// "Keep all best photos": the best photos of every group stay, every other photo of the groups
+// goes to Backup > Similar. Same rule as keepPlan() in web/client/src/pages/Similar.jsx.
 function keepPlan(groups) {
-  const keep = [];
-  const guarded = []; // not best, but kept for a person: [{ ...photo, guards: [cluster, ...] }]
-  const move = [];
-  for (const g of groups) {
-    const best = g.members.filter((m) => m.best);
-    keep.push(...best);
-    const seen = new Set(best.flatMap((m) => m.people || []));
-    const others = g.members.filter((m) => !m.best)
-      .sort((a, b) => (b.best_score ?? -1) - (a.best_score ?? -1) || a.id - b.id);
-    for (const m of others) {
-      const missing = (m.people || []).filter((c) => !seen.has(c));
-      if (missing.length) {
-        guarded.push({ ...m, guards: missing });
-        missing.forEach((c) => seen.add(c));
-      } else move.push(m);
-    }
+  const keep = groups.flatMap(bestOfGroup);
+  const move = groups.flatMap((g) => g.members.filter((m) => !m.best));
+  return { keep, move };
+}
+
+// what a move would do, shown before it is confirmed:
+//   missing: files that cannot be moved now, with the reason
+//   lostPeople: people whose every photo in this client would go to the backup, with those photos
+async function movePlanDetails(pool, clientId, move) {
+  const ids = move.map((m) => m.id);
+  const rows = ids.length ? (await pool.query('SELECT id, path FROM photos WHERE id = ANY($1::int[])', [ids])).rows : [];
+  const missing = [];
+  for (const r of rows) {
+    if (fs.existsSync(r.path)) continue;
+    const dir = path.dirname(r.path);
+    const drive = /^[A-Za-z]:/.test(r.path) ? r.path.slice(0, 2).toUpperCase() : null;
+    const reason = drive && !fs.existsSync(`${drive}\\`) ? `drive ${drive} is not connected`
+      : !fs.existsSync(dir) ? `folder ${dir} does not exist` : 'file not found';
+    missing.push({ id: r.id, name: path.basename(r.path), path: r.path, reason });
   }
-  return { keep, guarded, move };
+  const lost = ids.length ? (await pool.query(`
+    SELECT f.person_cluster AS cluster, pe.name,
+           json_agg(json_build_object('id', f.photo_id, 'bbox', f.bbox) ORDER BY p.taken_at, f.photo_id) AS photos
+    FROM faces f JOIN photos p ON p.id = f.photo_id LEFT JOIN people pe ON pe.cluster = f.person_cluster
+    WHERE p.client_id = $1 AND f.person_cluster IS NOT NULL
+    GROUP BY f.person_cluster, pe.name
+    HAVING bool_and(p.id = ANY($2::int[]))
+    ORDER BY f.person_cluster`, [clientId, ids])).rows : [];
+  return {
+    missing,
+    lostPeople: lost.map((r) => ({ cluster: r.cluster, name: r.name || `Person ${r.cluster}`, photos: r.photos })),
+  };
 }
 
 app.get('/api/similar', wrap(async (req, res) => {
@@ -1095,6 +1107,19 @@ app.post('/api/similar/best', wrap(async (req, res) => {
 
 const groupsLeft = (groups) => groups.filter((g) => !g.members.some((m) => m.picked_best)).length;
 
+// before "Keep all best photos" asks: the numbers, files that cannot move, people left without a photo
+app.get('/api/similar/plan', wrap(async (req, res) => {
+  const pool = await db();
+  const clientId = int(req.query.client);
+  const { groups } = await similarPhotos(pool, clientId);
+  const { keep, move } = keepPlan(groups);
+  const inGroups = groups.reduce((n, g) => n + g.members.length, 0);
+  res.json({
+    groups: groups.length, inGroups, keep: keep.length, move: move.length, left: groupsLeft(groups),
+    ...(await movePlanDetails(pool, clientId, move)),
+  });
+}));
+
 // "Select all best photos": the suggested best photo of every group without a choice is accepted
 app.post('/api/similar/accept', wrap(async (req, res) => {
   const pool = await db();
@@ -1140,8 +1165,8 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
   const { groups } = await similarPhotos(pool, clientId);
   const left = groupsLeft(groups);
   if (left) throw new HttpError(400, `${plural(left, 'group')} still ${left === 1 ? 'has' : 'have'} no best photo selected`);
-  const { move: rest, guarded } = keepPlan(groups);
-  if (!rest.length) throw new HttpError(400, 'Nothing to move: every photo left is a best photo or the only photo of someone');
+  const { move: rest } = keepPlan(groups);
+  if (!rest.length) throw new HttpError(400, 'Nothing to move: every photo in the groups is a best photo');
   if (int(req.body.count) !== rest.length) {
     throw new HttpError(409, `The groups changed (${rest.length} photos now, ${req.body.count} confirmed). Reload the page and try again.`);
   }
@@ -1160,7 +1185,11 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
     const done = []; // [from, to] of files already moved, to undo on failure
     const conn = await pool.connect();
     try {
-      if (!fs.existsSync(photo.path)) throw new Error('file not found (is the drive plugged in?)');
+      if (!fs.existsSync(photo.path)) {
+        const drive = /^[A-Za-z]:/.test(photo.path) ? photo.path.slice(0, 2).toUpperCase() : null;
+        throw new Error(drive && !fs.existsSync(`${drive}\\`) ? `drive ${drive} is not connected`
+          : !fs.existsSync(path.dirname(photo.path)) ? `folder ${path.dirname(photo.path)} does not exist` : 'file not found');
+      }
       if ([dest, ...companions.map((c) => c.backup)].some((f) => fs.existsSync(f))) throw new Error('already a file with this name in backup/similar');
       await conn.query('BEGIN');
       await conn.query(`
@@ -1187,13 +1216,16 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
     } catch (e) {
       await conn.query('ROLLBACK').catch(() => {});
       for (const [from, to] of done.reverse()) moveFile(to, from); // put the files back
-      skipped.push(`${path.basename(photo.path)}: ${e.message}`);
+      const reason = { EBUSY: 'the file is open in another program', EPERM: 'Windows refused access to the file (open or read-only?)',
+        EACCES: 'no permission to move the file', ENOSPC: 'the disk is full', EXDEV: 'could not copy to the backup drive' }[e.code] || e.message;
+      skipped.push({ id: photo.id, name: path.basename(photo.path), path: photo.path, reason });
     } finally {
       conn.release();
     }
   }
   removeSortedLinks(client.name, moved);
-  res.json({ ok: !skipped.length, moved: moved.length, kept_for_people: guarded.length, skipped });
+  const backup = (await pool.query('SELECT count(*)::int AS n FROM similar_backups WHERE client_id = $1', [clientId])).rows[0].n;
+  res.json({ ok: !skipped.length, planned: rest.length, moved: moved.length, skipped, backup });
 }));
 
 // Backup tab: { similar: [{ group_id, items: [...] }] }, groups and photos in capture-time order
