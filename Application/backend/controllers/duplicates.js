@@ -1,12 +1,14 @@
 // Duplicate groups and resolving them: request handlers (the routes are in routes/duplicates.js).
-import fs from 'node:fs';
+
 import path from 'node:path';
 import { db } from '../config/db.js';
-import { BACKUP_DIR } from '../config/paths.js';
-import { backupOne } from '../models/backups.js';
-import { removeLinksOf, toDate } from '../services/files.js';
+
+
+import { toDate } from '../services/files.js';
 import { HttpError, int, wrap } from '../services/http.js';
 import { job } from '../services/jobs.js';
+import { moveToBackup } from '../models/backups.js';
+import { syncClientFolder } from '../services/clientFolders.js';
 
 export const getDuplicates = wrap(async (req, res) => {
   const client = int(req.query.client);
@@ -56,27 +58,45 @@ export const postDuplicatesByGroupResolve = wrap(async (req, res) => {
     return res.json({ ok: true, moved: 0 });
   }
 
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  let moved = 0;
-  const skipped = [];
-  const gone = []; // moved photos, for their links in sorted/
-  for (const m of members) {
-    if (keepIds.includes(m.id)) continue;
-    if (!fs.existsSync(m.path)) { // nothing to move: the photo only leaves the app (as before)
-      await pool.query('DELETE FROM photos WHERE id = $1', [m.id]);
-      continue;
-    }
-    const dest = path.join(BACKUP_DIR, `${m.id}_${path.basename(m.path)}`);
-    // the photo row, faces, ... are kept in duplicate_backups.snapshot (Restore on the Backup tab).
-    // Its preview stays on disk for the Backup tab.
-    const err = await backupOne(pool, m, dest, (conn, snap) => conn.query(
-      'INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size, photo_id, snapshot) VALUES ($1, $2, $3, $4, $5, $6)',
-      [m.client_id, m.path, dest, m.file_size, m.id, snap]));
-    if (err) { skipped.push(`${path.basename(m.path)}: ${err}`); continue; }
-    gone.push({ id: m.id, path: m.path, client_id: m.client_id, backup: dest });
-    moved++;
-  }
-  await removeLinksOf(pool, gone);
-  if (!skipped.length) await pool.query('DELETE FROM duplicates WHERE group_id = $1', [group]);
+  const { moved, skipped } = await moveDuplicates(pool, group, members, keepIds);
   res.json({ ok: !skipped.length, moved, skipped, error: skipped.length ? `Could not move: ${skipped.join('; ')}` : undefined });
 });
+
+// Move the members of one duplicate group that are not in keepIds from Clients/<Client>/<Event>/ to
+// Clients/<Client>/Backup/Duplicate/; the row, faces, ... are kept in duplicate_backups.snapshot
+// (Restore on the Backup tab). Used by the Duplicates tab and by Settings > "Move all duplicates".
+export async function moveDuplicates(pool, group, members, keepIds) {
+  let moved = 0;
+  const skipped = [];
+  for (const m of members) {
+    if (keepIds.includes(m.id)) continue;
+    const r = await moveToBackup(pool, m.id, 'duplicates', (conn, { snapshot, dest, companions, photo }) => conn.query(
+      'INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size, photo_id, snapshot, companions) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)',
+      [photo.client_id, photo.path, dest, photo.file_size, photo.id, snapshot, JSON.stringify(companions)]));
+    if (r.error) { skipped.push(`${path.basename(m.path)}: ${r.error}`); continue; }
+    moved++;
+  }
+  for (const id of new Set(members.map((m) => m.client_id))) syncClientFolder(id);
+  if (!skipped.length) await pool.query('DELETE FROM duplicates WHERE group_id = $1', [group]);
+  return { moved, skipped };
+}
+
+// Settings > "Move all duplicates to backup" with Apply: every group keeps its largest file.
+export async function moveAllDuplicates() {
+  const pool = await db();
+  const rows = (await pool.query(`
+    SELECT d.group_id, p.id, p.path, p.client_id
+    FROM duplicates d JOIN photos p ON p.id = d.photo_id
+    ORDER BY d.group_id, p.file_size DESC NULLS LAST, p.id`)).rows;
+  const groups = new Map();
+  for (const r of rows) groups.set(r.group_id, [...(groups.get(r.group_id) || []), r]);
+  let moved = 0;
+  const skipped = [];
+  for (const [group, members] of groups) {
+    if (members.length < 2) continue;
+    const r = await moveDuplicates(pool, group, members, [members[0].id]);
+    moved += r.moved;
+    skipped.push(...r.skipped);
+  }
+  return { moved, skipped };
+}

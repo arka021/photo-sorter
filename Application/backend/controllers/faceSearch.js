@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { db } from '../config/db.js';
 import { POSSIBLE_MATCH, SEED, STRONG_MATCH, dot, findFaces, keepQuery, queries, storedFaces } from '../services/faceSearch.js';
-import { sortedPlace } from '../services/files.js';
+
 import { HttpError, int, wrap } from '../services/http.js';
 
 export const postFaceSearchUpload = wrap(async (req, res) => {
@@ -82,7 +82,7 @@ export const postFaceSearch = wrap(async (req, res) => {
   const hits = [...best.values()].sort((a, b) => b.sim - a.sim).slice(0, 1000);
   const ids = hits.map((h) => h.photo_id);
   const info = new Map((await pool.query(`
-    SELECT p.id, p.path, p.taken_at, c.name AS client_name, e.label AS event_label
+    SELECT p.id, p.path, p.client_file, p.taken_at, c.name AS client_name, e.label AS event_label
     FROM photos p LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
     WHERE p.id = ANY($1)`, [ids])).rows.map((r) => [r.id, r]));
   const names = new Map((await pool.query('SELECT cluster, name FROM people')).rows.map((r) => [r.cluster, r.name]));
@@ -109,7 +109,7 @@ export const postFaceSearch = wrap(async (req, res) => {
         taken_at: p.taken_at,
         name: path.basename(p.path),
         folder: path.dirname(path.resolve(p.path)),
-        sorted_folder: sortedPlace(p)?.dir ?? null,
+        sorted_folder: p.client_file && fs.existsSync(p.client_file) ? path.dirname(p.client_file) : null, // Clients/<Client>/<Event>/
       };
     }),
   });

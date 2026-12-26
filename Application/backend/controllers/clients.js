@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import { db } from '../config/db.js';
 import { DUP_GROUPS_OF_CLIENT, blurrySql } from '../models/clients.js';
 import { cleanLabel, ruleFolderNames } from '../models/folders.js';
-import { insideSorted, reveal, sortedDirOf, toDate } from '../services/files.js';
+import { reveal, toDate } from '../services/files.js';
 import { HttpError, int, wrap } from '../services/http.js';
 import { job } from '../services/jobs.js';
+import { clientDirOf } from '../services/clientFolders.js';
+import { syncClientFolder } from '../services/clientFolders.js';
 
 export const getClients = wrap(async (_req, res) => {
   const { rows } = await (await db()).query(`
@@ -17,15 +19,16 @@ export const getClients = wrap(async (_req, res) => {
            (SELECT array_agg(id) FROM (SELECT p.id FROM photos p
               WHERE p.client_id = c.id AND p.preview_path IS NOT NULL
               ORDER BY md5(p.id::text) LIMIT 3) s) AS covers
+           , c.folder
     FROM clients c ORDER BY c.id DESC`);
-  res.json(rows.map((c) => ({ ...c, covers: c.covers || [], exported: fs.existsSync(sortedDirOf(c.name)) })));
+  res.json(rows.map((c) => ({ ...c, covers: c.covers || [], exported: !!c.folder && fs.existsSync(clientDirOf(c.folder)) })));
 });
 
 export const getClientsById = wrap(async (req, res) => {
   const pool = await db();
   const id = int(req.params.id);
   const client = (await pool.query(`
-    SELECT c.id, c.name, c.created_at,
+    SELECT c.id, c.name, c.created_at, c.folder,
            (SELECT count(*) FROM photos p WHERE p.client_id = c.id)::int AS photos,
            (SELECT count(*) FROM duplicate_backups b WHERE b.client_id = c.id)::int AS backups,
            (SELECT count(*) FROM review_backups b WHERE b.client_id = c.id)::int AS review_backups,
@@ -52,23 +55,24 @@ export const getClientsById = wrap(async (req, res) => {
     FROM photos p WHERE p.client_id = $1 AND p.event_id IS NULL AND NOT ${blurrySql(req, 'p')}`, [id])).rows[0];
   res.json({
     ...client,
-    exported: fs.existsSync(sortedDirOf(client.name)),
-    sortedPath: sortedDirOf(client.name),
+    exported: !!client.folder && fs.existsSync(clientDirOf(client.folder)),
+    sortedPath: clientDirOf(client.folder), // Clients/<Client>/
+    clientPath: clientDirOf(client.folder),
     events: events.filter((e) => e.photos > 0).map((e) => ({ ...e, samples: e.samples || [] })),
     noEvent: { ...noEvent, samples: noEvent.samples || [] },
   });
 });
 
 // Delete a client and everything the pipeline made for it.
-// Original photos are NOT touched: only database rows, previews and sorted/<client>/ (hard links).
-// Files already moved to duplicates_backup/ stay there.
+// Original photos are NOT touched: only database rows, previews. The client's folder in Clients/ is kept.
+// Its folder in Clients/ stays on disk (it may hold the only copy of some photos).
 export const deleteClientsById = wrap(async (req, res) => {
   const id = int(req.params.id);
   if (job.running && (job.clientId === id || job.kind !== 'import')) {
     throw new HttpError(409, `Wait for "${job.title}" to finish first`);
   }
   const pool = await db();
-  const client = (await pool.query('SELECT id, name FROM clients WHERE id = $1', [id])).rows[0];
+  const client = (await pool.query('SELECT id, name, folder FROM clients WHERE id = $1', [id])).rows[0];
   if (!client) throw new HttpError(404, 'Client not found');
 
   const conn = await pool.connect();
@@ -94,23 +98,19 @@ export const deleteClientsById = wrap(async (req, res) => {
 
   // files made by the pipeline for this client
   for (const p of previews) fs.rmSync(p, { force: true });
-  let sortedRemoved = false;
-  const sameName = (await pool.query('SELECT count(*)::int AS n FROM clients WHERE name = $1', [client.name])).rows[0].n;
-  const sortedDir = sortedDirOf(client.name);
-  if (!sameName && insideSorted(sortedDir) && fs.existsSync(sortedDir)) {
-    fs.rmSync(sortedDir, { recursive: true, force: true });
-    sortedRemoved = true;
-  }
+  // Clients/<Client>/ stays on disk: it can hold the only copy of photos whose source is gone
+  // (and the Backup folder). It is not reused for another client with the same name.
+  const folderKept = client.folder && fs.existsSync(clientDirOf(client.folder)) ? clientDirOf(client.folder) : null;
   // a finished import of this client is no longer shown (its photos are gone)
   if (!job.running && job.clientId === id) Object.assign(job, { importId: null, status: null, clientId: null, summary: null });
-  res.json({ ok: true, name: client.name, photos, previews: previews.length, sortedRemoved });
+  res.json({ ok: true, name: client.name, photos, previews: previews.length, sortedRemoved: false, folderKept });
 });
 
 export const postClientsByIdReveal = wrap(async (req, res) => {
-  const client = (await (await db()).query('SELECT name FROM clients WHERE id = $1', [int(req.params.id)])).rows[0];
+  const client = (await (await db()).query('SELECT folder FROM clients WHERE id = $1', [int(req.params.id)])).rows[0];
   if (!client) throw new HttpError(404, 'Client not found');
-  const dir = sortedDirOf(client.name);
-  if (!fs.existsSync(dir)) throw new HttpError(404, 'Not exported yet');
+  const dir = clientDirOf(client.folder);
+  if (!dir || !fs.existsSync(dir)) throw new HttpError(404, 'The client folder is not built yet. Click "Update client folder".');
   reveal(dir);
   res.json({ ok: true });
 });
@@ -147,6 +147,7 @@ export const patchEventsById = wrap(async (req, res) => {
     }
   }
   await pool.query('UPDATE events SET label = $1, label_manual = $2 WHERE id = $3', [label, !!label, id]);
+  syncClientFolder(event.client_id); // the event folder in Clients/<Client>/ gets the new name
   res.json({ ok: true, label });
 });
 

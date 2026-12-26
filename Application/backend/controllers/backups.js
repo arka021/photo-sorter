@@ -2,11 +2,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, transaction } from '../config/db.js';
-import { SIMILAR_BACKUP_DIR } from '../config/paths.js';
+
 import { BACKUPS, backupKind, restoreSnapshot } from '../models/backups.js';
-import { moveFile, relinkPhoto, reveal } from '../services/files.js';
+import { moveFile, reveal } from '../services/files.js';
 import { HttpError, int, wrap } from '../services/http.js';
 import { job } from '../services/jobs.js';
+import { backupDirOf } from '../services/clientFolders.js';
+import { syncClientFolder } from '../services/clientFolders.js';
 
 // Backup tab: { similar: [{ group_id, items }], duplicates: [items], review: [items], folders }
 // similar is group by group; everything in capture-time order
@@ -29,9 +31,10 @@ export const getClientsByIdBackups = wrap(async (req, res) => {
            0 AS companions, snapshot IS NOT NULL AS restorable ${extra}
     FROM ${table} WHERE client_id = $1 ORDER BY taken_at NULLS LAST, id`, [clientId])).rows
     .map((r) => ({ ...r, name: path.basename(r.original_path), exists: fs.existsSync(r.backup_path) }));
+  const folder = (await pool.query('SELECT folder FROM clients WHERE id = $1', [clientId])).rows[0]?.folder;
   res.json({
-    folder: SIMILAR_BACKUP_DIR,
-    folders: Object.fromEntries(Object.entries(BACKUPS).map(([k, v]) => [k, v.dir])),
+    folder: folder ? backupDirOf(folder, 'similar') : null,
+    folders: Object.fromEntries(Object.keys(BACKUPS).map((k) => [k, folder ? backupDirOf(folder, k) : null])),
     similar: [...groups.values()],
     duplicates: await others('duplicate_backups'),
     review: await others('review_backups', ', reason'),
@@ -39,7 +42,10 @@ export const getClientsByIdBackups = wrap(async (req, res) => {
 });
 
 export const postBackupsByKindReveal = wrap(async (req, res) => {
-  const { dir } = backupKind(req.params.kind);
+  backupKind(req.params.kind);
+  const folder = (await (await db()).query('SELECT folder FROM clients WHERE id = $1', [int(req.body?.client)])).rows[0]?.folder;
+  if (!folder) throw new HttpError(404, 'This client has no folder yet');
+  const dir = backupDirOf(folder, req.params.kind);
   fs.mkdirSync(dir, { recursive: true });
   reveal(dir);
   res.json({ ok: true });
@@ -60,7 +66,7 @@ export const getBackupsByKindByIdPreview = wrap(async (req, res) => {
 // similar group, album places, ...
 export const postBackupsByKindByIdRestore = wrap(async (req, res) => {
   const kind = req.params.kind;
-  const { table, dir } = backupKind(kind);
+  const { table, sub } = backupKind(kind);
   const pool = await db();
   const b = (await pool.query(`SELECT * FROM ${table} WHERE id = $1`, [int(req.params.id)])).rows[0];
   if (!b) throw new HttpError(404, 'This photo was already restored');
@@ -70,8 +76,10 @@ export const postBackupsByKindByIdRestore = wrap(async (req, res) => {
   if (job.running && (job.clientId === null || job.clientId === b.client_id)) {
     throw new HttpError(409, `Wait for "${job.title}" to finish first`);
   }
-  const files = [[b.backup_path, b.original_path], ...(b.companions || []).map((c) => [c.backup, c.original])];
-  if (!fs.existsSync(b.backup_path)) throw new HttpError(404, `The file is no longer in ${path.basename(dir)}: ${b.backup_path}`);
+  // back to its event folder in Clients/ (where it was); photos moved before Clients/ existed go back to their source place
+  const back = b.snapshot.photo?.client_file || b.original_path;
+  const files = [[b.backup_path, back], ...(b.companions || []).map((c) => [c.backup, c.original])];
+  if (!fs.existsSync(b.backup_path)) throw new HttpError(404, `The file is no longer in Backup/${sub}: ${b.backup_path}`);
   const taken = files.find(([, to]) => fs.existsSync(to));
   if (taken) throw new HttpError(409, `There is already a file at ${taken[1]}. Move it away first.`);
   if ((await pool.query('SELECT 1 FROM photos WHERE path = $1', [b.original_path])).rowCount) {
@@ -98,6 +106,6 @@ export const postBackupsByKindByIdRestore = wrap(async (req, res) => {
       throw new HttpError(500, `Could not move the file back: ${e.message}`);
     }
   });
-  await relinkPhoto(pool, photo.id).catch(() => { /* the next Export sorted folder makes it */ });
-  res.json({ ok: true, photo_id: photo.id, path: b.original_path });
+  syncClientFolder(b.client_id); // its People links again; a renamed event folder gets it
+  res.json({ ok: true, photo_id: photo.id, path: back });
 });

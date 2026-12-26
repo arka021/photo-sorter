@@ -356,7 +356,7 @@ function KeepDialog({ plan, busy, onCancel, onMove, onViewLost }) {
         <div>
           <h2>Keep {plural(plan.keep, 'best photo')} and move {plural(plan.move, 'photo')} to Backup &gt; Similar?</h2>
           <p className="muted">{fmtNum(plan.inGroups)} photos in groups − {fmtNum(plan.keep)} best = {fmtNum(plan.move)} to move.
-            The files go to backup/similar/, never deleted; Restore on the Backup tab puts each one back.</p>
+            The files go to the client's Backup\Similar folder, never deleted; Restore on the Backup tab puts each one back.</p>
         </div>
       </div>
       {people > 0 ? (

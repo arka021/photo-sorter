@@ -369,20 +369,20 @@ function WorkingTile({ name }) {
   );
 }
 
-// ---------- export: build sorted/<client>/ and show the folder tree ----------
+// ---------- export: update Clients/<client>/ and show the folder tree ----------
 
 function ExportDialog({ job, onClose }) {
   const running = job.running && job.kind === 'export';
   const done = !job.running && job.kind === 'export';
-  const isPeople = (f) => f.name.includes('\\people\\');
+  const isPeople = (f) => f.name.includes('\\People\\') || f.name.includes('\\Backup\\');
   const folders = [...(job.result?.folders || [])].sort((a, b) => isPeople(a) - isPeople(b));
-  const root = `sorted\\${job.clientName ? job.clientName.replace(/[<>:"/\\|?*]/g, '_').trim() : ''}\\`;
+  const root = `Clients\\${folders[0]?.name.split('\\')[0] ?? ''}\\`;
   const inner = (name) => name.slice(name.indexOf('\\') + 1);
 
   return (
     <Modal onClose={onClose} width={500}>
       <div className="modal-head">
-        <h2>{running ? 'Building sorted folder' : done && job.exitCode === 0 ? 'Sorted folder ready' : 'Export'}</h2>
+        <h2>{running ? 'Updating client folder' : done && job.exitCode === 0 ? 'Client folder ready' : 'Client folder'}</h2>
         <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="close" /></button>
       </div>
       <div className="bar green"><div style={{ width: `${job.kind === 'export' ? job.percent : 0}%` }} /></div>

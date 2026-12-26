@@ -250,3 +250,16 @@ FROM (SELECT snapshot FROM similar_backups
       UNION ALL SELECT snapshot FROM review_backups WHERE snapshot IS NOT NULL) s,
      jsonb_array_elements(coalesce(s.snapshot->'faces', '[]')) f
 WHERE f->>'person_cluster' IS NOT NULL;
+
+-- Clients/<folder>/: each client's own folder (ai/client_folders.py). The folder name is chosen
+-- once (Title Case of the name, "Dolon (2)" for a second client with the same name) and kept,
+-- also when the client is renamed. client_file = where the photo is inside it now: its event
+-- folder, or Backup/<Similar|Duplicate|Blur>/ (then the row is in a *_backups table).
+-- The source file (photos.path) is never moved or changed.
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS folder TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS clients_folder_unique ON clients (lower(folder));
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS client_file TEXT;
+ALTER TABLE photo_companions ADD COLUMN IF NOT EXISTS client_file TEXT;
+-- RAW companions moved to Backup with their photo (as similar_backups.companions)
+ALTER TABLE duplicate_backups ADD COLUMN IF NOT EXISTS companions JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE review_backups ADD COLUMN IF NOT EXISTS companions JSONB NOT NULL DEFAULT '[]';

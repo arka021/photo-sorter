@@ -35,9 +35,3 @@ export const REEL_UPLOADS = path.join(DATA_DIR, 'reel-uploads');
 export const FAV_DIR = path.join(DATA_DIR, 'favorites');
 export const GUEST_QR_DIR = path.join(DATA_DIR, 'guest', 'qr');
 export const SETTINGS_FILE = path.join(DATA_DIR, 'app-settings.json');
-
-// before Clients/ (kept until every client has its folder)
-export const SORTED_DIR = path.join(ROOT, 'sorted');
-export const BACKUP_DIR = path.join(ROOT, 'duplicates_backup');
-export const REVIEW_BACKUP_DIR = path.join(ROOT, 'review_backup');
-export const SIMILAR_BACKUP_DIR = path.join(ROOT, 'backup', 'similar');

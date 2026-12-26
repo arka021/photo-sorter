@@ -1,13 +1,15 @@
 // Review: blurry photos and closed eyes: request handlers (the routes are in routes/review.js).
-import fs from 'node:fs';
+
 import path from 'node:path';
 import { db } from '../config/db.js';
-import { REVIEW_BACKUP_DIR } from '../config/paths.js';
-import { photoSnapshot } from '../models/backups.js';
+
+
 import { KEEP_COLUMN, reviewRequest } from '../models/review.js';
-import { moveError, moveFile, removeLinksOf } from '../services/files.js';
+
 import { HttpError, int, wrap } from '../services/http.js';
 import { job } from '../services/jobs.js';
+import { moveToBackup } from '../models/backups.js';
+import { syncClientFolder } from '../services/clientFolders.js';
 
 // Every checked photo with its scores. The page applies the thresholds itself, so moving a
 // slider is instant. blink = the most closed eye of any main face (0 open, 1 closed).
@@ -51,38 +53,16 @@ export const postReviewMove = wrap(async (req, res) => {
     throw new HttpError(409, `Wait for "${job.title}" to finish first`);
   }
 
-  fs.mkdirSync(REVIEW_BACKUP_DIR, { recursive: true });
   const moved = [];
   const skipped = [];
-  const gone = [];
   for (const p of photos) {
-    const name = path.basename(p.path);
-    const dest = path.join(REVIEW_BACKUP_DIR, `${p.id}_${name}`);
-    const conn = await pool.connect();
-    let fileMoved = false;
-    try {
-      if (!fs.existsSync(p.path)) throw new Error('file not found');
-      if (fs.existsSync(dest)) throw new Error('a file with this name is already in review_backup');
-      await conn.query('BEGIN');
-      await conn.query(
-        'INSERT INTO review_backups (client_id, original_path, backup_path, file_size, reason, photo_id, snapshot) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [p.client_id, p.path, dest, p.file_size, tab, p.id, await photoSnapshot(conn, p.id)],
-      );
-      await conn.query('DELETE FROM photos WHERE id = $1', [p.id]); // only the database row; faces cascade
-      moveFile(p.path, dest);
-      fileMoved = true;
-      await conn.query('COMMIT');
-    } catch (e) {
-      await conn.query('ROLLBACK').catch(() => {});
-      if (fileMoved) moveFile(dest, p.path); // the database did not save it: put the photo back
-      skipped.push(`${name}: ${moveError(e)}`);
-      continue;
-    } finally {
-      conn.release();
-    }
+    // the file moves from Clients/<Client>/<Event>/ to Clients/<Client>/Backup/Blur/ (closed eyes too)
+    const r = await moveToBackup(pool, p.id, 'review', (conn, { snapshot, dest, companions, photo }) => conn.query(
+      'INSERT INTO review_backups (client_id, original_path, backup_path, file_size, reason, photo_id, snapshot, companions) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)',
+      [photo.client_id, photo.path, dest, photo.file_size, tab, photo.id, snapshot, JSON.stringify(companions)]));
+    if (r.error) { skipped.push(`${path.basename(p.path)}: ${r.error}`); continue; }
     moved.push(p.id);
-    gone.push({ id: p.id, path: p.path, client_id: p.client_id, backup: dest }); // its preview stays for the Backup tab
   }
-  await removeLinksOf(pool, gone);
+  for (const c of new Set(photos.map((p) => p.client_id))) syncClientFolder(c);
   res.json({ ok: !skipped.length, moved, skipped });
 });

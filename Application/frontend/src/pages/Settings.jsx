@@ -48,8 +48,8 @@ export default function SettingsPage() {
               <dd>{h.db ? <span className="badge green">Running</span> : <><span className="badge red">Not running</span> <span className="muted">Start it with “docker compose up -d” in the project folder. ({h.error})</span></>}</dd>
               <dt>Python</dt><dd className="mono">{h.python}</dd>
               <dt>Previews</dt><dd className="mono">{h.folders.previews}</dd>
-              <dt>Sorted folders</dt><dd className="mono">{h.folders.sorted}</dd>
-              <dt>Duplicate backup</dt><dd className="mono">{h.folders.backup}</dd>
+              <dt>Client folders</dt><dd className="mono">{h.folders.clients}</dd>
+              <dt>App data</dt><dd className="mono">{h.folders.data}</dd>
             </dl>
           </div>
         )}
@@ -90,10 +90,13 @@ function StepRow({ step, job }) {
     if (step.needsFolder) Object.assign(body, { folder, client });
     if (step.canApply) {
       body.apply = apply;
-      if (apply && !confirm('Move the duplicate files of every group to duplicates_backup?')) return;
+      if (apply && !confirm('Move the duplicate files of every group to each client\'s Backup\\Duplicate folder?')) return;
     }
     try {
-      await api('/api/pipeline/run', { method: 'POST', body });
+      const r = await api('/api/pipeline/run', { method: 'POST', body });
+      if (r.applied) {
+        alert(`${r.applied.moved} files moved to Backup\\Duplicate.` + (r.applied.skipped.length ? `\n\nNot moved:\n${r.applied.skipped.join('\n')}` : ''));
+      }
     } catch (e) {
       alert(e.message);
     }
@@ -163,7 +166,7 @@ function RunAllPanel({ job }) {
       <h3>Run all steps</h3>
       <p className="muted small">
         One click runs every step one after another: photo details, previews, duplicates, events,
-        labels from what the photos show, faces, people and the sorted folders.
+        labels from what the photos show, faces, people and the client folders.
         Choose a folder to sort a new set of photos, or leave it empty to redo everything for every client.
         Duplicates are only found, never moved; confirm them on the client page.
       </p>

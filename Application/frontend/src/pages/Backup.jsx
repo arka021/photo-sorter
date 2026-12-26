@@ -4,10 +4,10 @@ import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
 
 // Backup tab of a client. Folders inside it:
-//   Similar:        photos that were not the best of their similar group (backup/similar/), group by group
-//   Duplicates:     copies moved away on the Duplicates tab (duplicates_backup/)
-//   Blurry / eyes:  photos moved away on the Review page (review_backup/)
-// Restore puts a photo back where it was: the file goes back to its original place and the photo
+//   Similar:        photos that were not the best of their similar group (Clients/<client>/Backup/Similar/), group by group
+//   Duplicates:     copies moved away on the Duplicates tab (Backup/Duplicate/)
+//   Blurry / eyes:  photos moved away on the Review page (Backup/Blur/)
+// Restore puts a photo back where it was: the file goes back to its event folder and the photo
 // comes back into the app with the same id, faces (same person number and name), folder, ...
 // Photos moved before Restore existed for Duplicates / Review have no Restore button.
 // Nothing here deletes a file.
@@ -67,7 +67,7 @@ export function BackupTab({ clientId, onChanged }) {
               </div>
               <span className="muted small">{hint} Nothing here is deleted.</span>
               <span className="grow" />
-              <button className="btn" onClick={() => api(`/api/backups/${folder}/reveal`, { method: 'POST' }).catch((e) => alert(e.message))}>
+              <button className="btn" onClick={() => api(`/api/backups/${folder}/reveal`, { method: 'POST', body: { client: clientId } }).catch((e) => alert(e.message))}>
                 <Icon name="folder" size={16} /> Open backup folder
               </button>
             </div>

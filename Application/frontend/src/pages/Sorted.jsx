@@ -22,16 +22,16 @@ export default function SortedPage() {
     <>
       <div className="page-head">
         <div>
-          <h1>Sorted folders</h1>
-          <p className="sub">Ready-to-deliver folders, one per client: a folder per event and per person. They take no extra space (the photos are linked, not copied).</p>
+          <h1>Client folders</h1>
+          <p className="sub">One folder per client in Clients\: a folder per event, People\ (hard links, no extra space) and Backup\. Photos on the same drive are hard links; photos from another drive are checked copies.</p>
         </div>
       </div>
       <Loader state={sorted}>
         {(list) => (list.length === 0 ? <div className="empty">No clients yet.</div> : (
           <div className="sorted-list">
             {list.map((c) => {
-              const events = c.folders.filter((f) => !f.name.startsWith('people\\'));
-              const people = c.folders.filter((f) => f.name.startsWith('people\\'));
+              const events = c.folders.filter((f) => !f.name.startsWith('People\\') && !f.name.startsWith('Backup\\'));
+              const people = c.folders.filter((f) => f.name.startsWith('People\\'));
               return (
                 <div key={c.id} className="sorted-card">
                   <div className="sorted-head">
@@ -42,7 +42,7 @@ export default function SortedPage() {
                     <div className="head-actions">
                       {c.exported && <button className="btn" onClick={() => reveal(c.id)}><Icon name="external" size={16} /> Open in Explorer</button>}
                       <button className={`btn ${c.exported ? '' : 'green'}`} disabled={job.running} onClick={() => exportClient(c.id)}>
-                        <Icon name="download" size={16} /> {c.exported ? 'Rebuild' : 'Export'}
+                        <Icon name="download" size={16} /> {c.exported ? 'Update' : 'Build'}
                       </button>
                     </div>
                   </div>
@@ -52,13 +52,13 @@ export default function SortedPage() {
                         <div key={f.name} className="tree-row"><span className="tree-branch">├─</span> <span className="tree-name">{f.name}\</span> {fmtNum(f.files)}</div>
                       ))}
                       {people.length > 0 && (
-                        <div className="tree-row"><span className="tree-branch">└─</span> <span className="tree-name">people\</span> {people.length} people</div>
+                        <div className="tree-row"><span className="tree-branch">└─</span> <span className="tree-name">People\</span> {people.length} people</div>
                       )}
                       {people.map((f) => (
                         <div key={f.name} className="tree-row indent"><span className="tree-branch">├─</span> <span className="tree-name">{f.name.slice(7)}\</span> {fmtNum(f.files)}</div>
                       ))}
                     </div>
-                  ) : <div className="muted">Not exported yet.</div>}
+                  ) : <div className="muted">Not built yet.</div>}
                 </div>
               );
             })}

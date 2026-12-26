@@ -357,7 +357,7 @@ export function PersonPage() {
                 <FaceCrop photoId={p.photo_id} bbox={p.bbox} size={84} />
                 <div>
                   <h1><PersonName key={p.cluster} person={p} className="person-title" /></h1>
-                  <p className="sub">{plural(p.photos, 'photo')} · click the name to change it. The sorted folder uses this name.</p>
+                  <p className="sub">{plural(p.photos, 'photo')} · click the name to change it. The client folder's People\ uses this name.</p>
                 </div>
               </div>
               {p.photos > 0 && (

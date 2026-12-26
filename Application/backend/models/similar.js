@@ -1,5 +1,6 @@
 // Similar photos: burst groups, their best photos, and the plan of "Keep all best photos".
-import fs from 'node:fs';
+
+import { fileProblem } from '../services/clientFolders.js';
 import path from 'node:path';
 
 // { groups: [{ group_id, members }], singles, ungrouped }. members are in capture-time order and
@@ -70,15 +71,11 @@ export function keepPlan(groups) {
 //   lostPeople: people whose every photo in this client would go to the backup, with those photos
 export async function movePlanDetails(pool, clientId, move) {
   const ids = move.map((m) => m.id);
-  const rows = ids.length ? (await pool.query('SELECT id, path FROM photos WHERE id = ANY($1::int[])', [ids])).rows : [];
+  const rows = ids.length ? (await pool.query('SELECT id, path, client_file FROM photos WHERE id = ANY($1::int[])', [ids])).rows : [];
   const missing = [];
   for (const r of rows) {
-    if (fs.existsSync(r.path)) continue;
-    const dir = path.dirname(r.path);
-    const drive = /^[A-Za-z]:/.test(r.path) ? r.path.slice(0, 2).toUpperCase() : null;
-    const reason = drive && !fs.existsSync(`${drive}\\`) ? `drive ${drive} is not connected`
-      : !fs.existsSync(dir) ? `folder ${dir} does not exist` : 'file not found';
-    missing.push({ id: r.id, name: path.basename(r.path), path: r.path, reason });
+    const reason = fileProblem(r); // the file that moves is the one in Clients/<Client>/<Event>/
+    if (reason) missing.push({ id: r.id, name: path.basename(r.client_file || r.path), path: r.client_file || r.path, reason });
   }
   const lost = ids.length ? (await pool.query(`
     SELECT f.person_cluster AS cluster, pe.name,

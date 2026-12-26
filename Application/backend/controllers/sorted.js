@@ -1,16 +1,18 @@
-// Sorted folders on disk: request handlers (the routes are in routes/sorted.js).
+// Client folders on disk (Clients/<Client>/): request handlers (the routes are in routes/sorted.js).
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { db } from '../config/db.js';
-import { listFolders, sortedDirOf } from '../services/files.js';
+
 import { wrap } from '../services/http.js';
+import { clientDirOf } from '../services/clientFolders.js';
+import { listClientFolder } from '../services/clientFolders.js';
 
 export const getSorted = wrap(async (_req, res) => {
-  const clients = (await (await db()).query('SELECT id, name FROM clients ORDER BY id DESC')).rows;
+  const clients = (await (await db()).query('SELECT id, name, folder FROM clients ORDER BY id DESC')).rows;
   res.json(clients.map((c) => {
-    const dir = sortedDirOf(c.name);
-    if (!fs.existsSync(dir)) return { ...c, path: dir, exported: false, folders: [] };
-    return { ...c, path: dir, exported: true, builtAt: fs.statSync(dir).mtime, folders: listFolders(dir) };
+    const dir = clientDirOf(c.folder); // Clients/<Client>/
+    if (!dir || !fs.existsSync(dir)) return { ...c, path: dir, exported: false, folders: [] };
+    return { ...c, path: dir, exported: true, builtAt: fs.statSync(dir).mtime, folders: listClientFolder(dir) };
   }));
 });
 

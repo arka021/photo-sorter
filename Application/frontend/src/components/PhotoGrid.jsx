@@ -257,7 +257,7 @@ export function Lightbox({ photos, index, onIndex, onClose, onChanged }) {
           <div className="viewer-foot">
             <div className="muted small">{index + 1} of {photos.length}</div>
             <button className="btn wide" onClick={reveal}>Open original in {navigator.platform.startsWith('Win') ? 'Windows' : 'folder'}</button>
-            <button className="btn wide" onClick={revealSorted}><Icon name="folder" size={16} /> Open in sorted folder</button>
+            <button className="btn wide" onClick={revealSorted}><Icon name="folder" size={16} /> Open in client folder</button>
           </div>
         </>}
       </aside>

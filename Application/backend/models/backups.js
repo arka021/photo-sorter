@@ -1,29 +1,46 @@
 // Backups (Similar, Duplicates, Review): saving a photo's snapshot and putting it back.
 import fs from 'node:fs';
 import { hasGuestMatches } from '../config/db.js';
-import { BACKUP_DIR, REVIEW_BACKUP_DIR, SIMILAR_BACKUP_DIR } from '../config/paths.js';
+import path from 'node:path';
+import { BACKUP_SUB, backupDirOf, fileProblem, freeName } from '../services/clientFolders.js';
 import { moveError, moveFile } from '../services/files.js';
 import { HttpError } from '../services/http.js';
 
-// Move one photo to a backup folder: save its backup row (insert(conn, snapshot)), take it out of
-// the app (faces, ... cascade; kept in the snapshot), move the file. All or nothing: on failure the
-// file is put back and the error is returned.
-export async function backupOne(pool, photo, dest, insert) {
+// Move one photo (and its RAW files) from its event folder to Clients/<Client>/Backup/<Similar|
+// Duplicate|Blur>/: save its backup row (insert(conn, { snapshot, dest, companions, photo })), take
+// it out of the app (faces, ... cascade; kept in the snapshot), move the files inside Clients/.
+// The source file is not touched. All or nothing: on failure the files go back.
+// Returns { photo, dest } or { photo, error }.
+export async function moveToBackup(pool, photoId, kind, insert) {
+  const photo = (await pool.query(`
+    SELECT p.id, p.path, p.client_id, p.client_file, p.file_size, p.taken_at, p.similar_group, c.folder
+    FROM photos p JOIN clients c ON c.id = p.client_id WHERE p.id = $1`, [photoId])).rows[0];
+  if (!photo) return { photo: { id: photoId, path: '' }, error: 'already moved' };
+  const problem = fileProblem(photo) || (photo.folder ? null : 'the client has no folder yet: click "Update client folder"');
+  if (problem) return { photo, error: problem };
+  const dir = backupDirOf(photo.folder, kind);
+  fs.mkdirSync(dir, { recursive: true });
+  const taken = new Set();
+  const dest = freeName(dir, path.basename(photo.client_file), taken);
+  const companions = (await pool.query('SELECT client_file FROM photo_companions WHERE photo_id = $1 AND client_file IS NOT NULL', [photoId])).rows
+    .filter((c) => fs.existsSync(c.client_file))
+    .map((c) => ({ original: c.client_file, backup: freeName(dir, path.basename(c.client_file), taken) }));
+  const done = []; // [from, to] already moved, to undo on failure
   const conn = await pool.connect();
-  let fileMoved = false;
   try {
-    if (fs.existsSync(dest)) throw new Error('a file with this name is already in the backup folder');
     await conn.query('BEGIN');
-    await insert(conn, await photoSnapshot(conn, photo.id));
-    await conn.query('DELETE FROM photos WHERE id = $1', [photo.id]);
-    moveFile(photo.path, dest);
-    fileMoved = true;
+    await insert(conn, { snapshot: await photoSnapshot(conn, photoId), dest, companions, photo });
+    await conn.query('DELETE FROM photos WHERE id = $1', [photoId]);
+    for (const [from, to] of [[photo.client_file, dest], ...companions.map((c) => [c.original, c.backup])]) {
+      moveFile(from, to);
+      done.push([from, to]);
+    }
     await conn.query('COMMIT');
-    return null;
+    return { photo, dest };
   } catch (e) {
     await conn.query('ROLLBACK').catch(() => {});
-    if (fileMoved) moveFile(dest, photo.path);
-    return moveError(e);
+    for (const [from, to] of done.reverse()) moveFile(to, from);
+    return { photo, error: moveError(e) };
   } finally {
     conn.release();
   }
@@ -72,9 +89,9 @@ export async function restoreSnapshot(conn, snap, { duplicates = true, photo: ph
 // The three backup folders. Each keeps the photo's snapshot (photoSnapshot) for Restore; rows moved
 // before snapshots existed (duplicates, review) have none: their file is there, Restore is not.
 export const BACKUPS = {
-  similar: { table: 'similar_backups', dir: SIMILAR_BACKUP_DIR },
-  duplicates: { table: 'duplicate_backups', dir: BACKUP_DIR },
-  review: { table: 'review_backups', dir: REVIEW_BACKUP_DIR },
+  similar: { table: 'similar_backups', sub: BACKUP_SUB.similar },
+  duplicates: { table: 'duplicate_backups', sub: BACKUP_SUB.duplicates },
+  review: { table: 'review_backups', sub: BACKUP_SUB.review },
 };
 
 export const backupKind = (kind) => {

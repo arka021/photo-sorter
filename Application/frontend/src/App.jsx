@@ -19,7 +19,7 @@ const NAV = [
   ['/', 'Clients', 'folder'],
   ['/search', 'Search by face', 'search'],
   ['/review', 'Review', 'eye'],
-  ['/sorted', 'Sorted folders', 'grid'],
+  ['/sorted', 'Client folders', 'grid'],
   ['/reels', 'Reels', 'film'],
   ['/zoom-reel', 'Infinite Zoom', 'play'],
   ['/guest-qr', 'Guest QR', 'qr'],

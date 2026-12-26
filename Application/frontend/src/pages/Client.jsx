@@ -104,8 +104,8 @@ export default function ClientPage() {
                     title="The best photo of each similar group, plus sharp single photos with open eyes">Create Best Photos group</button>
                 )}
                 <button className="btn green big" disabled={job.running} onClick={exportFolder}
-                  title={job.running ? `Wait for "${job.title}" to finish` : `Build ${c.sortedPath}`}>
-                  <Icon name="download" size={17} /> Export sorted folder
+                  title={job.running ? `Wait for "${job.title}" to finish` : `Update ${c.clientPath || 'the client folder'}`}>
+                  <Icon name="download" size={17} /> Update client folder
                 </button>
               </div>
             </div>
@@ -273,7 +273,7 @@ function DuplicatesTab({ clientId, onChanged }) {
             <div className="empty-state">
               <div className="ok-dot"><Icon name="check" size={22} /></div>
               <b>{list.length ? 'All duplicates reviewed' : 'No duplicates found'}</b>
-              <span className="muted">Moved files are in the duplicates_backup folder, never deleted.</span>
+              <span className="muted">Moved files are in the client's Backup\Duplicate folder, never deleted.</span>
             </div>
           );
         }

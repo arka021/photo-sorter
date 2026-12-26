@@ -5,7 +5,7 @@ import { db } from '../config/db.js';
 import { blurrySql } from '../models/clients.js';
 import { cleanLabel, ruleFolderNames } from '../models/folders.js';
 import { movePhoto } from '../models/photos.js';
-import { reveal, sendPhotoFile, sortedPlace } from '../services/files.js';
+import { reveal, sendPhotoFile } from '../services/files.js';
 import { HttpError, int, wrap } from '../services/http.js';
 
 export const getPhotos = wrap(async (req, res) => {
@@ -87,30 +87,32 @@ export const getPhotosByIdPreview = wrap((req, res) => sendPhotoFile(req, res, '
 export const getPhotosByIdWork = wrap((req, res) => sendPhotoFile(req, res, 'work_path'));
 
 export const getPhotosByIdOriginal = wrap(async (req, res) => {
-  const { rows } = await (await db()).query('SELECT path FROM photos WHERE id = $1', [int(req.params.id)]);
+  const { rows } = await (await db()).query('SELECT path, client_file FROM photos WHERE id = $1', [int(req.params.id)]);
   const ext = path.extname(rows[0]?.path || '').toLowerCase();
   if (!['.jpg', '.jpeg', '.png'].includes(ext)) {
     return sendPhotoFile(req, res, 'preview_path'); // RAW files: browsers can't show them
   }
-  return sendPhotoFile(req, res, 'path');
+  // the source (D:, a card, ...) may be gone: then its copy in Clients/<Client>/<Event>/
+  return sendPhotoFile(req, res, rows[0] && !fs.existsSync(rows[0].path) && rows[0].client_file ? 'client_file' : 'path');
 });
 
 // show the original file in Explorer
-// show the photo in Explorer: the original file, or (body { where: 'sorted' }) its link in sorted/<client>/<folder>/
+// show the photo in Explorer: the original file, or (body { where: 'sorted' }) its file in Clients/<Client>/<Event>/
 export const postPhotosByIdReveal = wrap(async (req, res) => {
   const { rows } = await (await db()).query(`
-    SELECT p.id, p.path, c.name AS client_name, e.label FROM photos p
-    LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
-    WHERE p.id = $1`, [int(req.params.id)]);
+    SELECT p.id, p.path, p.client_file FROM photos p WHERE p.id = $1`, [int(req.params.id)]);
   const photo = rows[0];
   if (!photo) throw new HttpError(404, 'Photo not found');
   if (req.body?.where === 'sorted') {
-    const target = sortedPlace(photo);
-    if (!target) throw new HttpError(404, 'The sorted folder is not built yet. Click "Export sorted folder" on the client page first.');
-    reveal(target.file && fs.existsSync(target.file) ? target.file : target.dir, !!target.file && fs.existsSync(target.file));
+    // its file in Clients/<Client>/<Event>/
+    if (!photo.client_file || !fs.existsSync(photo.client_file)) throw new HttpError(404, 'The photo is not in the client folder yet. Click "Update client folder" on the client page.');
+    reveal(photo.client_file, true);
     return res.json({ ok: true });
   }
-  if (!fs.existsSync(photo.path)) throw new HttpError(404, `File not found: ${photo.path}`);
+  if (!fs.existsSync(photo.path)) {
+    if (photo.client_file && fs.existsSync(photo.client_file)) { reveal(photo.client_file, true); return res.json({ ok: true, inClientFolder: true }); }
+    throw new HttpError(404, `File not found: ${photo.path}`);
+  }
   reveal(photo.path, true);
   res.json({ ok: true });
 });

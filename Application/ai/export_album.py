@@ -21,8 +21,7 @@ from pathlib import Path
 import psycopg2
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from analyze_photos import load_image
-from organize_photos import safe_name
+from analyze_photos import RAW_EXTENSIONS, raw_picture
 from scan_exif import load_config
 
 from paths import ALBUMS_DIR  # Data/albums
@@ -31,6 +30,20 @@ PAGE = (2339, 1654)   # A4 landscape at 200 dpi
 MARGIN = 90
 RESERVED = {"con", "prn", "aux", "nul", *(f"{n}{i}" for n in ("com", "lpt") for i in range(1, 10))}
 
+
+
+def load_image(path: Path) -> Image.Image:
+    """The photo, upright: RAW files give the JPEG the camera stored inside them."""
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        return raw_picture(path)[0]
+    return ImageOps.exif_transpose(Image.open(path))
+
+
+def safe_name(text):
+    """Folder-safe name (album folders keep the names they had)."""
+    bad = '<>:"/\\|?*'
+    out = "".join("_" if c in bad else c for c in str(text))
+    return out.strip() or "unknown"
 
 def folder_name(text):
     """safe_name(), plus the other names Windows refuses: ending in a dot, or CON, NUL..."""

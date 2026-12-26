@@ -1,6 +1,7 @@
 // People (face clusters) and their names: request handlers (the routes are in routes/people.js).
 import { db, pool } from '../config/db.js';
 import { int, wrap } from '../services/http.js';
+import { syncClientFolder } from '../services/clientFolders.js';
 
 export const getPeople = wrap(async (req, res) => {
   const params = [];
@@ -36,5 +37,7 @@ export const putPeopleByCluster = wrap(async (req, res) => {
   } else {
     await pool.query('DELETE FROM people WHERE cluster = $1', [cluster]);
   }
+  const clients = (await pool.query('SELECT DISTINCT p.client_id FROM faces f JOIN photos p ON p.id = f.photo_id WHERE f.person_cluster = $1', [cluster])).rows;
+  for (const c of clients) syncClientFolder(c.client_id); // People/<name>/ in Clients/<Client>/
   res.json({ ok: true, cluster, name: name || null });
 });

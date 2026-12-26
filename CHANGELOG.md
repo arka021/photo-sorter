@@ -2,7 +2,33 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased] - Similar tab and Backup
+## [Unreleased] - New folder layout and client folders
+
+### Folder layout
+- The code is in `Application/` (backend, frontend, ai, guest_app, database, docker-compose.yml, .env); generated
+  files are in `Data/` (previews, work copies, models, reels, albums, templates, favorites, guest selfies and QR
+  codes, database backups). Stored preview and work paths were rewritten, so nothing has to be made again.
+- The backend is split MVC style: `config/`, `models/`, `controllers/`, `routes/`, `services/`, and a short `server.js`.
+  Every route, answer and page stays the same.
+- Run commands: `cd Application/backend && npm start` (build first with `cd Application/frontend && npm run build`);
+  database: `cd Application && docker compose up -d`.
+
+### Client folders (replace sorted/ and the backup folders)
+- `Clients/<client>/` has one folder per event with photos, `People/<name>/` (hard links) and `Backup/Similar`,
+  `Backup/Duplicate`, `Backup/Blur`. It is built on import and kept up to date after every move, rename and
+  restore. Same-drive photos are hard links; photos from another drive are SHA-256-checked copies, after a free
+  space check. Source folders and memory cards are only read.
+- Moving to backup (Similar, Duplicates, Review) moves the file from its event folder into `Backup/`; Restore moves
+  it back. Read-only files from a camera card are handled.
+- Same client names get `Name (2)/`, same file names get `name (2).jpg`, so nothing is overwritten.
+- Existing clients were moved over without losing manual choices; the old `sorted/` copies were removed only where
+  an identical file (same file or same SHA-256) is in `Clients/`.
+- "Export sorted folder" is now **Update client folder**, the Sorted folders page is **Client folders**.
+- Settings > "Move all duplicates to backup" with Apply now uses the same move as the Duplicates tab (with Restore);
+  `remove_duplicates.py` only lists the groups. `organize_photos.py` was removed.
+- Album export works again for RAW files (export_album.py imported a helper that no longer existed).
+
+## Similar tab and Backup
 
 ### People and backups
 - A person whose photos have **all** moved to a backup (Similar, Duplicates or Blurry / eyes) is hidden from

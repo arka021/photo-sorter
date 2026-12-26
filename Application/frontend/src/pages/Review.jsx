@@ -244,8 +244,8 @@ export function ReviewTab({ tab, lists, limits, setLimits, onChanged }) {
       {confirming && (
         <Modal width={460} onClose={busy ? undefined : () => setConfirming(false)}>
           <div className="modal-head"><h2>Move {plural(ids.length, 'photo')} to backup?</h2></div>
-          <p>The original {ids.length === 1 ? 'file moves' : 'files move'} out of the client's folder into <span className="mono">review_backup</span>. Nothing is deleted, but the app no longer shows {ids.length === 1 ? 'it' : 'them'}.</p>
-          <p className="muted small">Sorted folders keep their link until you export them again.</p>
+          <p>The original {ids.length === 1 ? 'file moves' : 'files move'} out of the client's folder into its <span className="mono">Backup\Blur</span> folder. Nothing is deleted, but the app no longer shows {ids.length === 1 ? 'it' : 'them'}.</p>
+          <p className="muted small">Restore on the Backup tab moves {ids.length === 1 ? 'it' : 'them'} back to the event folder.</p>
           <div className="modal-actions">
             <button className="btn" autoFocus disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
             <button className="btn primary" disabled={busy || !ids.length} onClick={() => send('/api/review/move', { ids, confirm: true })}>

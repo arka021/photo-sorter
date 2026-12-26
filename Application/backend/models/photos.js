@@ -1,13 +1,10 @@
-// Moving a photo to another event folder (database row and its links in the sorted folder).
-import fs from 'node:fs';
-import path from 'node:path';
-
-import { folderDir, insideSorted, sortedDirOf } from '../services/files.js';
+// Moving a photo to another event folder (database row; its file in Clients/<Client>/ follows).
+import { syncClientFolder } from '../services/clientFolders.js';
 import { HttpError } from '../services/http.js';
 
 // Move a photo to another folder (event label) of its client: into the client's event with
-// that label (the one closest in time), or a new event with that label. If the sorted folder
-// was already built, its link there moves too, so sorted/<client>/ matches straight away.
+// that label (the one closest in time), or a new event with that label. Its file in
+// Clients/<Client>/<Event>/ moves to the new event folder (ai/client_folders.py).
 // The photo is marked as moved by hand: sorting again never takes it out (photos.folder_manual).
 export async function movePhoto(pool, id, label) {
   const photo = (await pool.query(`
@@ -32,22 +29,6 @@ export async function movePhoto(pool, id, label) {
     await pool.query('DELETE FROM events e WHERE e.id = $1 AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.event_id = e.id)', [photo.event_id]);
   }
 
-  // same names as organize_photos.py: sorted/<client>/<main>/<sub>/<photo id>_<file name>
-  const clientDir = photo.client_name ? sortedDirOf(photo.client_name) : null;
-  if (clientDir && insideSorted(clientDir) && fs.existsSync(clientDir)) {
-    const file = `${photo.id}_${path.basename(photo.path.replace(/\\/g, '/'))}`;
-    const from = folderDir(clientDir, photo.old_label);
-    const to = folderDir(clientDir, label);
-    if (from !== to && fs.existsSync(path.join(from, file))) {
-      fs.mkdirSync(to, { recursive: true });
-      if (!fs.existsSync(path.join(to, file))) fs.renameSync(path.join(from, file), path.join(to, file));
-      else fs.rmSync(path.join(from, file), { force: true });
-      // remove folders left empty: the sub-folder, then its main folder (never the client folder)
-      for (let dir = from; dir !== clientDir && dir.startsWith(clientDir + path.sep); dir = path.dirname(dir)) {
-        if (fs.readdirSync(dir).length) break;
-        fs.rmdirSync(dir);
-      }
-    }
-  }
+  syncClientFolder(photo.client_id); // its file moves to the new event folder in Clients/<Client>/
   return eventId;
 }

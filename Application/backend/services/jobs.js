@@ -11,14 +11,14 @@ export const STEPS = [
   { id: 'scan', script: 'scan_exif.py', title: 'Reading photo details', detail: 'Read EXIF (date, camera, size) of every JPG/RAW in a folder and register a client.', needsFolder: true },
   { id: 'analyze', script: 'analyze_photos.py', title: 'Making small previews', detail: 'Read each new original once: SHA-256, an upright 1600 px work copy (draft decoding), a 512 px preview and pHash from it.' },
   { id: 'duplicates', script: 'find_duplicates.py', title: 'Finding duplicates', detail: 'Inside each client: group exact copies (same SHA-256) and look-alikes (pHash distance 8 or less, multi-index hashing).' },
-  { id: 'remove', script: 'remove_duplicates.py', title: 'Move all duplicates to backup', detail: 'Keep the largest file in each group, move the rest to duplicates_backup. Dry run unless Apply is ticked.', canApply: true },
+  { id: 'remove', script: 'remove_duplicates.py', title: 'Move all duplicates to backup', detail: 'Keep the largest file in each group, move the rest to the client\'s Backup/Duplicate folder (Restore on the Backup tab). Without Apply it only lists them.', canApply: true },
   { id: 'events', script: 'group_events.py', title: 'Grouping into events', detail: 'Split each client\'s photos into events wherever there is a gap of more than 3 hours.' },
   { id: 'classify', script: 'classify_events.py', title: 'Sorting into folders', detail: 'CLIP looks at every photo and puts it into a folder by what is in it: first the main type (marriage, travel, birthday, stage show, family, ...), then the sub-folder (marriage/gaye holud, marriage/wedding, travel/river, ...). Photos it is not sure about go into "unsorted". Folders and limits are in ai/folder_rules.json. Photos you moved by hand stay where you put them.' },
   { id: 'faces', script: 'scan_faces.py', title: 'Finding faces', detail: 'Find clear faces in the 1600 px work copy of each photo, never the original (MTCNN, 95% sure or more) and store a fingerprint (FaceNet).' },
   { id: 'cluster', script: 'cluster_faces.py', title: 'Grouping people', detail: 'Faces with similar fingerprints become the same person; two faces in one photo never do.' },
   { id: 'quality', script: 'quality_check.py', title: 'Checking blur and eyes', detail: 'Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".' },
   { id: 'similar', script: 'group_similar.py', title: 'Picking the best photos', detail: 'Group burst shots (alike and at most 5 seconds apart) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.' },
-  { id: 'organize', script: 'organize_photos.py', title: 'Building sorted folders', detail: 'Hard-link every photo into sorted/<client>/<event>/ and sorted/<client>/people/<person>/.' },
+  { id: 'organize', script: 'client_folders.py', title: 'Building client folders', detail: 'Clients/<client>/<event>/: hard links from the same drive, checked copies from another drive (free space checked first); People/<person>/ as hard links. The source files are only read.' },
 ];
 
 export const IMPORT_STEPS = ['scan', 'analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'quality', 'similar', 'organize'];
@@ -309,7 +309,7 @@ export function importTasks(folder, clientName) {
         check: () => (job.clientId ? null : 'Could not read the new client id from scan_exif.py'),
       };
     }
-    if (id === 'organize') return { id, label: s.title, args: () => [s.script, ...client(), '--clean'] };
+    if (id === 'organize') return { id, label: s.title, args: () => [s.script, ...client()] };
     return { id, label: s.title, args: () => [s.script, ...client()] };
   });
   return [{ id: 'prescan', label: 'Counting the files', args: ['prescan.py', folder] }, ...tasks];

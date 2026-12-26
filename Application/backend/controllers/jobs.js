@@ -4,6 +4,7 @@ import path from 'node:path';
 import { PYTHON } from '../config/app.js';
 import { db } from '../config/db.js';
 import { HttpError, int, wrap } from '../services/http.js';
+import { moveAllDuplicates } from './duplicates.js';
 import { RUN_ALL_STEPS, STEPS, emitStatus, importTasks, job, jobStatus, listeners, logLine, rowStatus, startImport, startJob } from '../services/jobs.js';
 
 export const postImport = wrap(async (req, res) => {
@@ -89,8 +90,8 @@ export const postClientsByIdExport = wrap(async (req, res) => {
   const client = (await (await db()).query('SELECT id, name FROM clients WHERE id = $1', [int(req.params.id)])).rows[0];
   if (!client) throw new HttpError(404, 'Client not found');
   startJob(
-    { kind: 'export', title: `Exporting ${client.name}`, clientId: client.id, clientName: client.name },
-    [{ id: 'organize', label: 'Building sorted folder', args: ['organize_photos.py', '--client', String(client.id), '--clean'] }],
+    { kind: 'export', title: `Updating the folder of ${client.name}`, clientId: client.id, clientName: client.name },
+    [{ id: 'organize', label: 'Building client folder', args: ['client_folders.py', '--client', String(client.id)] }],
   );
   res.json(jobStatus());
 });
@@ -111,7 +112,13 @@ export const postPipelineRun = wrap(async (req, res) => {
     const client = String(req.body.client || '').trim();
     if (client) args.push(client);
   }
-  if (step.canApply && req.body.apply === true) args.push('--apply');
+  if (step.id === 'remove' && req.body.apply === true) {
+    // done here, the same way as the Duplicates tab: files go to each client's Backup/Duplicate/
+    // with a snapshot, so Restore works (the script only shows the plan)
+    if (job.running) throw new HttpError(409, `Wait for "${job.title}" to finish first`);
+    const { moved, skipped } = await moveAllDuplicates();
+    return res.json({ ...jobStatus(), applied: { moved, skipped } });
+  }
   startJob({ kind: 'step', title: step.title }, [{ id: step.id, label: step.title, args }]);
   res.json(jobStatus());
 });
@@ -125,7 +132,7 @@ export const postPipelineRunAll = wrap(async (req, res) => {
     const tasks = RUN_ALL_STEPS.map((id) => {
       const s = STEPS.find((x) => x.id === id);
       // faces: --redo, as before (it skips photos already done otherwise); analyze: new photos only, as before
-      const args = id === 'organize' ? [s.script, '--clean'] : id === 'faces' ? [s.script, '--redo'] : [s.script];
+      const args = id === 'faces' ? [s.script, '--redo'] : [s.script];
       return { id, label: s.title, args };
     });
     startJob({ kind: 'step', title: 'Running all steps for every client' }, tasks);
