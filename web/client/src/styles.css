@@ -817,3 +817,14 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .backup-thumb { aspect-ratio: 1; cursor: default; }
 .backup-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .best-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+
+/* Similar tab: counts and "Keep all best photos" */
+.similar-stats { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)) minmax(240px, 1.3fr); gap: 14px; margin-bottom: 18px; align-items: stretch; }
+.similar-stats .stat { padding: 12px 16px 14px; }
+.similar-stats .stat-value { font-size: 24px; }
+.similar-keep { display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 10px 4px; }
+.similar-keep .btn { justify-content: center; }
+@media (max-width: 900px) { .similar-stats { grid-template-columns: 1fr 1fr; } }
+.review-card.suggested { border-style: dashed; background: transparent; }
+.event-row.similar-open .event-head b { color: var(--amber); }
+.guard-note { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background: var(--amber-soft); color: var(--amber); }

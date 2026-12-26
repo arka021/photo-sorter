@@ -111,6 +111,7 @@ function ruleFolderNames() {
   return folderRules.names;
 }
 const insideSorted = (dir) => path.dirname(dir) === SORTED_DIR;
+const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
 
 // open a file or folder in Explorer (Finder / file manager elsewhere). Local app only.
 function reveal(target, select = false) {
@@ -980,7 +981,8 @@ async function similarPhotos(pool, client) {
     SELECT p.id, p.path, p.client_id, p.event_id, p.taken_at, p.similar_group, p.best_score, p.picked_best,
            p.blur_score, p.blur_source, p.keep_blurry, p.keep_eyes, p.exposure_score,
            max(greatest(f.blink_left, f.blink_right)) AS blink,
-           (count(*) FILTER (WHERE f.eye_status = 'unreadable'))::int AS unreadable
+           (count(*) FILTER (WHERE f.eye_status = 'unreadable'))::int AS unreadable,
+           coalesce(array_agg(DISTINCT f.person_cluster) FILTER (WHERE f.person_cluster IS NOT NULL), '{}') AS people
     FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
     WHERE p.preview_path IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
     GROUP BY p.id
@@ -1008,13 +1010,45 @@ async function similarPhotos(pool, client) {
   }
   const byTime = (a, b) => String(a.taken_at ?? '9').localeCompare(String(b.taken_at ?? '9')) || a.id - b.id;
   const list = [...groups].map(([group_id, members]) => ({ group_id, members: members.sort(byTime) }));
+  // names of the people in these photos (people table; "Person 12" when not named)
+  const clusters = [...new Set(list.flatMap((g) => g.members.flatMap((m) => m.people)))];
+  const names = {};
+  if (clusters.length) {
+    for (const r of (await pool.query('SELECT cluster, name FROM people WHERE cluster = ANY($1::int[])', [clusters])).rows) names[r.cluster] = r.name;
+  }
   return {
+    people: Object.fromEntries(clusters.map((c) => [c, names[c] || `Person ${c}`])),
     ungrouped,
     groups: list.sort((a, b) => byTime(a.members[0], b.members[0])),
     singles: singles.sort(byTime),
   };
 }
 const bestOfGroup = (g) => g.members.filter((m) => m.best);
+
+// "Keep all best photos": which photos of the groups stay and which go to Backup > Similar.
+// The best photos stay. A photo that is not best also stays when it shows a person who is on
+// none of the photos staying in its group (the photo with the highest score of that person),
+// so nobody disappears from a group. Same rule as keepPlan() in web/client/src/pages/Similar.jsx.
+function keepPlan(groups) {
+  const keep = [];
+  const guarded = []; // not best, but kept for a person: [{ ...photo, guards: [cluster, ...] }]
+  const move = [];
+  for (const g of groups) {
+    const best = g.members.filter((m) => m.best);
+    keep.push(...best);
+    const seen = new Set(best.flatMap((m) => m.people || []));
+    const others = g.members.filter((m) => !m.best)
+      .sort((a, b) => (b.best_score ?? -1) - (a.best_score ?? -1) || a.id - b.id);
+    for (const m of others) {
+      const missing = (m.people || []).filter((c) => !seen.has(c));
+      if (missing.length) {
+        guarded.push({ ...m, guards: missing });
+        missing.forEach((c) => seen.add(c));
+      } else move.push(m);
+    }
+  }
+  return { keep, guarded, move };
+}
 
 app.get('/api/similar', wrap(async (req, res) => {
   res.json(await similarPhotos(await db(), int(req.query.client)));
@@ -1058,7 +1092,16 @@ app.post('/api/similar/best', wrap(async (req, res) => {
 // row is removed from the app but kept, with its faces, album places etc., in similar_backups, so
 // Restore puts the photo back exactly where it was. Previews and work copies stay on disk.
 
-const restOfGroups = (groups) => groups.flatMap((g) => g.members.filter((m) => !m.best));
+const groupsLeft = (groups) => groups.filter((g) => !g.members.some((m) => m.picked_best)).length;
+
+// "Select all best photos": the suggested best photo of every group without a choice is accepted
+app.post('/api/similar/accept', wrap(async (req, res) => {
+  const pool = await db();
+  const { groups } = await similarPhotos(pool, int(req.body?.client));
+  const ids = groups.filter((g) => !g.members.some((m) => m.picked_best)).flatMap(bestOfGroup).map((m) => m.id);
+  if (ids.length) await pool.query('UPDATE photos SET picked_best = true WHERE id = ANY($1::int[])', [ids]);
+  res.json({ ok: true, accepted: ids.length });
+}));
 
 // hard links of these photos in sorted/<client>/ (organize_photos.py: <id>_<name>). Removing a
 // link never removes a photo: the file itself is in backup/similar/. Copies (nlink 1) are left.
@@ -1080,8 +1123,10 @@ function removeSortedLinks(clientName, photos) {
 
 const hasGuestMatches = async (conn) => (await conn.query("SELECT to_regclass('guest_matches') IS NOT NULL AS ok")).rows[0].ok;
 
-// Body: { client, count, confirm: true }. count = the number the user confirmed: if the groups
-// changed since the page was loaded, nothing is moved.
+// "Keep all best photos". Body: { client, count, confirm: true }. Only when every group has a best
+// photo the user chose or accepted. count = the number of photos to move that the user confirmed:
+// if the groups changed since, nothing is moved. A file that cannot be moved stays where it is
+// and is named in "skipped".
 app.post('/api/similar/backup', wrap(async (req, res) => {
   const clientId = int(req.body?.client);
   if (req.body?.confirm !== true) throw new HttpError(400, 'Confirm before moving photos');
@@ -1092,8 +1137,10 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
     throw new HttpError(409, `Wait for "${job.title}" to finish first`);
   }
   const { groups } = await similarPhotos(pool, clientId);
-  const rest = restOfGroups(groups);
-  if (!rest.length) throw new HttpError(400, 'Every similar group has only its best photo left');
+  const left = groupsLeft(groups);
+  if (left) throw new HttpError(400, `${plural(left, 'group')} still ${left === 1 ? 'has' : 'have'} no best photo selected`);
+  const { move: rest, guarded } = keepPlan(groups);
+  if (!rest.length) throw new HttpError(400, 'Nothing to move: every photo left is a best photo or the only photo of someone');
   if (int(req.body.count) !== rest.length) {
     throw new HttpError(409, `The groups changed (${rest.length} photos now, ${req.body.count} confirmed). Reload the page and try again.`);
   }
@@ -1145,7 +1192,7 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
     }
   }
   removeSortedLinks(client.name, moved);
-  res.json({ ok: !skipped.length, moved: moved.length, skipped });
+  res.json({ ok: !skipped.length, moved: moved.length, kept_for_people: guarded.length, skipped });
 }));
 
 // Backup tab: { similar: [{ group_id, items: [...] }] }, groups and photos in capture-time order
