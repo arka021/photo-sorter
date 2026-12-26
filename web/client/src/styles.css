@@ -818,13 +818,25 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .backup-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .best-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 
-/* Similar tab: counts and "Keep all best photos" */
-.similar-stats { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)) minmax(230px, 1.3fr); gap: 14px; margin-bottom: 18px; align-items: stretch; }
-.similar-stats .stat { padding: 12px 16px 14px; }
-.similar-stats .stat-value { font-size: 24px; }
-.similar-keep { display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 10px 4px; }
-.similar-keep .btn { justify-content: center; }
-@media (max-width: 900px) { .similar-stats { grid-template-columns: 1fr 1fr; } }
+/* Similar tab: tabs, counts, button and view switch stay at the top while the photos scroll
+   underneath (sticky inside the scrolling .content; solid background so nothing shows through) */
+.similar-sticky { position: sticky; top: 0; z-index: 20; background: var(--bg); margin: 0 -32px 14px; padding: 8px 32px 2px;
+  border-bottom: 1px solid var(--line); box-shadow: 0 6px 12px -10px rgba(0, 0, 0, .25); }
+.similar-sticky .tabs { margin-bottom: 10px; }
+.similar-sticky .review-bar { margin-bottom: 8px; flex-wrap: nowrap; }
+.similar-sticky .view-hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.similar-sticky .review-bar .grow { display: none; }
+.similar-sticky .review-bar > .btn { flex-shrink: 0; }
+.similar-sticky .move-bar { margin-bottom: 8px; }
+.similar-stats { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-bottom: 10px; }
+.sstat { display: flex; align-items: baseline; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.sstat span { color: var(--muted); font-size: 13px; }
+.sstat b { font-size: 17px; font-weight: 650; }
+.sstat em { font-style: normal; font-size: 12.5px; color: var(--amber); }
+.similar-keep { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; justify-content: flex-end; }
+.similar-keep .btn { flex-shrink: 0; }
+.keep-note { max-width: 250px; line-height: 1.3; }
+.similar-stats .grow { flex: 1; }
 .review-card.suggested { border-style: dashed; background: transparent; }
 .event-row.similar-open .event-head b { color: var(--amber); }
-.guard-note { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background: var(--amber-soft); color: var(--amber); }
+.guard-note { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background: var(--amber-soft); color: var(--amber); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

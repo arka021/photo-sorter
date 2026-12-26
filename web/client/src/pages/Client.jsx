@@ -75,6 +75,16 @@ export default function ClientPage() {
           ['albums', 'Albums', c.albums],
           ['backup', 'Backup', c.similar_backups],
         ];
+        const tabsBar = (
+          <div className="tabs" role="tablist">
+            {tabs.map(([key, label, n]) => (
+              <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''}
+                onClick={() => setParams(key === 'events' ? {} : { tab: key }, { replace: true })}>
+                {label} <span className="count">{fmtNum(n)}</span>
+              </button>
+            ))}
+          </div>
+        );
         return (
           <>
             <div className="crumbs"><Link to="/">Clients</Link> › {c.name}</div>
@@ -104,14 +114,8 @@ export default function ClientPage() {
               <div className="notice">Still sorting this client ({job.percent}%, {job.steps[job.stepIndex]?.label.toLowerCase()}). This page updates when it is done.</div>
             )}
 
-            <div className="tabs" role="tablist">
-              {tabs.map(([key, label, n]) => (
-                <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''}
-                  onClick={() => setParams(key === 'events' ? {} : { tab: key }, { replace: true })}>
-                  {label} <span className="count">{fmtNum(n)}</span>
-                </button>
-              ))}
-            </div>
+            {/* on the Similar tab the tabs are drawn inside its fixed (sticky) top area */}
+            {(tab !== 'similar' || !similar.state.data) && tabsBar}
 
             {tab === 'events' && review.lists?.blurry.found.length > 0 && (
               <div className="notice">
@@ -123,7 +127,7 @@ export default function ClientPage() {
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
             {tab === 'similar' && (
               <Loader state={similar.state}>
-                {(data) => <SimilarTab key={id} clientId={id} data={data} onChanged={similar.reload} onMovedToBackup={reload} />}
+                {(data) => <SimilarTab key={id} clientId={id} data={data} tabs={tabsBar} onChanged={similar.reload} onMovedToBackup={reload} />}
               </Loader>
             )}
             {tab === 'backup' && <BackupTab key={id} clientId={c.id} onChanged={() => { reload(); similar.reload(); }} />}

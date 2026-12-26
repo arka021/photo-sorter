@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, fmtDate, fmtNum, plural, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
+import FaceCrop from '../components/FaceCrop.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 
 // Similar photos (burst shots) of one client. Photos stay in capture-time order: choosing the
@@ -55,7 +56,7 @@ export function keepPlan(groups) {
   return { keep, guarded, move };
 }
 
-export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
+export function SimilarTab({ clientId, data, tabs, onChanged, onMovedToBackup }) {
   const [view, setView] = useState('groups');
   const [count, setCount] = useState(PAGE.groups);
   const [open, setOpen] = useState(null); // { photos, index }
@@ -71,7 +72,9 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
   const picked = groups.reduce((n, g) => n + g.members.filter((m) => m.picked_best).length, 0);
   const left = groups.filter((g) => !selected(g)).length;
   const plan = keepPlan(groups);
-  const list = view === 'groups' ? groups : best;
+  // "Kept for a person": the groups with a photo that stays only because of someone's face
+  const keptGroups = groups.filter((g) => g.members.some((m) => plan.guarded.has(m.id)));
+  const list = view === 'groups' ? groups : view === 'kept' ? keptGroups : best;
   const shown = list.slice(0, count);
   const show = (next) => { setView(next); setCount(PAGE[next]); };
   const nameOf = (c) => people[c] || `Person ${c}`;
@@ -163,35 +166,42 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
       {ungrouped > 0 && (
         <div className="notice">{plural(ungrouped, 'photo')} not compared yet. Run “Picking the best photos” in Settings.</div>
       )}
+      <div className="similar-sticky">
+      {tabs}
       <div className="similar-stats">
-        <div className="stat"><div className="stat-label">Total photos</div><div className="stat-value">{fmtNum(inGroups + singles.length)}</div>
-          <div className="muted small">{fmtNum(singles.length)} with nothing similar</div></div>
-        <div className="stat"><div className="stat-label">Similar groups</div><div className="stat-value">{fmtNum(groups.length)}</div></div>
-        <div className="stat"><div className="stat-label">Photos in these groups</div><div className="stat-value">{fmtNum(inGroups)}</div></div>
-        <div className="stat"><div className="stat-label">Best photos selected</div><div className="stat-value">{fmtNum(picked)}</div>
-          <div className="muted small">{left ? `${plural(left, 'group')} left` : groups.length ? 'every group done' : ''}</div></div>
+        <div className="sstat" title="Every photo of this client"><span>Total photos</span><b>{fmtNum(inGroups + singles.length)}</b></div>
+        <div className="sstat"><span>Groups</span><b>{fmtNum(groups.length)}</b></div>
+        <div className="sstat" title="Photos in similar groups"><span>In groups</span><b>{fmtNum(inGroups)}</b></div>
+        <div className="sstat" title="Best photos you chose or accepted"><span>Best selected</span><b>{fmtNum(picked)}</b>
+          {left > 0 && <em>{plural(left, 'group')} left</em>}</div>
+        <span className="grow" />
         <div className="similar-keep">
-          <button className="btn primary big" disabled={busy || left > 0 || !plan.move.length} onClick={keepAllBest}
+          <button className="btn primary" disabled={busy || left > 0 || !plan.move.length} onClick={keepAllBest}
             title={left ? 'Select a best photo in every group first' : 'Move the other photos of the groups to Backup > Similar'}>
-            <Icon name="check" size={17} /> Keep all best photos
+            <Icon name="check" size={16} /> Keep all best photos
           </button>
-          <span className="muted small">
+          <span className="muted small keep-note">
             {left > 0 ? `Select a best photo in ${plural(left, 'more group')} first`
-              : plan.move.length ? `${plural(plan.move.length, 'photo')} will move to Backup > Similar` : 'Nothing left to move'}
+              : plan.move.length
+                ? `Keeps ${fmtNum(plan.keep.length + plan.guarded.size)} (${fmtNum(plan.keep.length)} best + ${fmtNum(plan.guarded.size)} for a person) · moves ${fmtNum(plan.move.length)}`
+                : 'Nothing left to move'}
           </span>
         </div>
       </div>
 
       <div className="review-bar">
         <div className="seg">
-          {[['groups', 'Similar groups', groups.length], ['best', 'Best photos', best.length]].map(([key, label, n]) => (
+          {[['groups', 'Similar groups', groups.length], ['best', 'Best photos', best.length],
+            ...(plan.guarded.size ? [['kept', 'Kept for a person', plan.guarded.size]] : [])].map(([key, label, n]) => (
             <button key={key} className={view === key ? 'on' : ''} aria-pressed={view === key} onClick={() => show(key)}>
               {label} <span className="count">{fmtNum(n)}</span>
             </button>
           ))}
         </div>
-        <span className="muted small">
-          {view === 'groups' ? 'Photos taken within a few seconds that look alike' : 'The best of each group, and photos with nothing similar'}
+        <span className="muted small view-hint">
+          {view === 'groups' ? 'Photos taken within a few seconds that look alike'
+            : view === 'kept' ? 'Not best, but kept: the face shown is on no best photo of its group'
+              : 'The best of each group, and photos with nothing similar'}
         </span>
         <span className="grow" />
         {view === 'groups' && groups.length > 0 && (onlyBest
@@ -210,6 +220,7 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
           </div>
         </div>
       )}
+      </div>
 
       {!shown.length && (
         <div className="empty-state">
@@ -218,10 +229,10 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
         </div>
       )}
 
-      {view === 'groups' && shown.length > 0 && (
+      {(view === 'groups' || view === 'kept') && shown.length > 0 && (
         <div className="events">
           {shown.map((g) => (
-            <SimilarGroup key={g.group_id} members={g.members} onlyBest={onlyBest} busy={busy}
+            <SimilarGroup key={g.group_id} members={g.members} onlyBest={onlyBest && view === 'groups'} busy={busy}
               guarded={plan.guarded} nameOf={nameOf}
               onChoose={(body) => choose(g, body)}
               onOpen={(index) => setOpen({ photos: g.members, index })} />
@@ -293,8 +304,12 @@ function SimilarGroup({ members, onlyBest, busy, guarded, nameOf, onChoose, onOp
               )}
             </figcaption>
             {guarded.has(p.id) && (
-              <div className="guard-note small" title="Keep all best photos does not move it">
-                Stays: only photo of {guarded.get(p.id).map(nameOf).join(', ')} here
+              <div className="guard-note small" title="Keep all best photos does not move it: this face was not found on any best photo of the group">
+                {guarded.get(p.id).map((c) => {
+                  const face = (p.faces || []).find((f) => f.c === c);
+                  return face ? <FaceCrop key={c} photoId={p.id} bbox={face.b} size={30} title={nameOf(c)} /> : null;
+                })}
+                <span>Stays: {guarded.get(p.id).map(nameOf).join(', ')} {guarded.get(p.id).length === 1 ? 'is' : 'are'} on no best photo here</span>
               </div>
             )}
           </figure>

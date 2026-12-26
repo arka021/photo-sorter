@@ -982,7 +982,8 @@ async function similarPhotos(pool, client) {
            p.blur_score, p.blur_source, p.keep_blurry, p.keep_eyes, p.exposure_score,
            max(greatest(f.blink_left, f.blink_right)) AS blink,
            (count(*) FILTER (WHERE f.eye_status = 'unreadable'))::int AS unreadable,
-           coalesce(array_agg(DISTINCT f.person_cluster) FILTER (WHERE f.person_cluster IS NOT NULL), '{}') AS people
+           coalesce(array_agg(DISTINCT f.person_cluster) FILTER (WHERE f.person_cluster IS NOT NULL), '{}') AS people,
+           coalesce(json_agg(json_build_object('c', f.person_cluster, 'b', f.bbox)) FILTER (WHERE f.person_cluster IS NOT NULL), '[]') AS faces
     FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
     WHERE p.preview_path IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
     GROUP BY p.id
