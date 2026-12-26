@@ -18,10 +18,14 @@ export function useSimilar(clientId, refresh) {
 }
 
 const byTime = (a, b) => String(a.taken_at ?? '9').localeCompare(String(b.taken_at ?? '9')) || a.id - b.id;
-const bestOf = (g) => g.members.find((m) => m.best) || g.members[0];
+// the best photos of a group: one or more (the user may pick several)
+const bestOf = (g) => {
+  const best = g.members.filter((m) => m.best);
+  return best.length ? best : g.members.slice(0, 1);
+};
 
-// the best photo of every similar group, plus every photo with nothing similar
-export const bestPhotos = ({ groups, singles }) => [...groups.map(bestOf), ...singles].sort(byTime);
+// the best photos of every similar group, plus every photo with nothing similar
+export const bestPhotos = ({ groups, singles }) => [...groups.flatMap(bestOf), ...singles].sort(byTime);
 
 export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
   const [view, setView] = useState('groups');
@@ -35,17 +39,23 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
 
   const { singles, ungrouped } = data;
   const best = bestPhotos({ groups, singles });
-  const rest = groups.reduce((n, g) => n + g.members.length - 1, 0);
+  const rest = groups.reduce((n, g) => n + g.members.length - bestOf(g).length, 0);
+  const bestInGroups = groups.reduce((n, g) => n + bestOf(g).length, 0);
   const list = view === 'groups' ? groups : best;
   const shown = list.slice(0, count);
   const show = (next) => { setView(next); setCount(PAGE[next]); };
 
-  // "Make best" / "Use score instead": only the badge moves, in place
+  // "Make best" / "Also best" / "Not best" / "Use score instead": only the badges change, in place
   const choose = async (group, body) => {
     const before = groups;
     if (!body.auto) {
-      setGroups((gs) => gs.map((g) => (g.group_id !== group.group_id ? g
-        : { ...g, members: g.members.map((m) => ({ ...m, best: m.id === body.id, picked_best: m.id === body.id })) })));
+      setGroups((gs) => gs.map((g) => {
+        if (g.group_id !== group.group_id) return g;
+        const now = new Set(bestOf(g).map((m) => m.id));
+        if (body.also === true) now.add(body.id);
+        else if (body.also === false) { if (now.size > 1) now.delete(body.id); } else { now.clear(); now.add(body.id); }
+        return { ...g, members: g.members.map((m) => ({ ...m, best: now.has(m.id), picked_best: now.has(m.id) })) };
+      }));
     }
     setBusy(true);
     try {
@@ -77,7 +87,7 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
     const ok = window.confirm(
       `Move ${plural(rest, 'photo')} to Backup › Similar?\n\n`
       + `These are the photos that are not the best of their group (${plural(groups.length, 'group')}). `
-      + 'The best photo of each group stays. The files are moved to backup/similar/, never deleted, '
+      + 'The best photos of each group stay. The files are moved to backup/similar/, never deleted, '
       + 'and each one can be put back with Restore on the Backup tab.',
     );
     if (!ok) return;
@@ -125,7 +135,7 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
       {onlyBest && view === 'groups' && (
         <div className="move-bar">
           <div className="move-bar-top">
-            <strong>{plural(groups.length, 'best photo')} selected</strong>
+            <strong>{plural(bestInGroups, 'best photo')} selected</strong>
             <span className="muted small">{plural(rest, 'other photo')} hidden</span>
             <button className="btn" disabled={busy} onClick={addToGroup}><Icon name="plus" size={16} /> Add to Best Photos group</button>
             <span className="grow" />
@@ -167,15 +177,17 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
 }
 
 function SimilarGroup({ members, onlyBest, busy, onChoose, onOpen }) {
-  const best = members.find((m) => m.best) || members[0];
+  const bests = members.filter((m) => m.best);
+  const picked = members.some((m) => m.picked_best);
   return (
     <section className="event-row">
       <div className="event-head">
         <b>{plural(members.length, 'similar photo')}</b>
         {members[0].taken_at && <span className="muted">{fmtDate(members[0].taken_at)}</span>}
-        {best.picked_best && (
-          <button className="btn small-btn" disabled={busy} title="Forget your choice and use the highest score"
-            onClick={() => onChoose({ id: best.id, auto: true })}>Use score instead</button>
+        {bests.length > 1 && <span className="badge green">{bests.length} best</span>}
+        {picked && (
+          <button className="btn small-btn" disabled={busy} title="Forget your choices and use the highest score"
+            onClick={() => onChoose({ id: (bests[0] || members[0]).id, auto: true })}>Use score instead</button>
         )}
       </div>
       <div className="review-grid">
@@ -186,9 +198,22 @@ function SimilarGroup({ members, onlyBest, busy, onChoose, onOpen }) {
               <span className="muted small" title="Sharpness 60, open eyes 25, exposure 15">
                 {p.best_score === null ? 'No score' : `Score ${Math.round(p.best_score)}`}{p.picked_best ? ' · your choice' : ''}
               </span>
-              {p.best
-                ? <span className="badge green">Best photo</span>
-                : <button className="btn small-btn" disabled={busy} onClick={() => onChoose({ id: p.id })}>Make best</button>}
+              {p.best ? (
+                <span className="best-actions">
+                  <span className="badge green">Best photo</span>
+                  {bests.length > 1 && (
+                    <button className="btn small-btn" disabled={busy} title="No longer one of the best photos"
+                      onClick={() => onChoose({ id: p.id, also: false })}>Not best</button>
+                  )}
+                </span>
+              ) : (
+                <span className="best-actions">
+                  <button className="btn small-btn" disabled={busy} title="Only this one is the best photo"
+                    onClick={() => onChoose({ id: p.id })}>Make best</button>
+                  <button className="btn small-btn" disabled={busy} title="Keep the best photos and add this one"
+                    onClick={() => onChoose({ id: p.id, also: true })}>+ Also best</button>
+                </span>
+              )}
             </figcaption>
           </figure>
         )))}

@@ -972,8 +972,9 @@ app.post('/api/review/move', wrap(async (req, res) => {
 // ---------- similar photos: burst groups and their best photo (ai/group_similar.py) ----------
 
 // { groups: [{ group_id, members }], singles, ungrouped }. members are in capture-time order and
-// never change place; the best photo has best: true (the one the user picked, else the highest
-// score). Groups are in the order of their first photo. singles = photos with nothing similar.
+// never change place; best photos have best: true: the ones the user picked (one or more), else
+// the one with the highest score. Groups are in the order of their first photo.
+// singles = photos with nothing similar.
 async function similarPhotos(pool, client) {
   const { rows } = await pool.query(`
     SELECT p.id, p.path, p.client_id, p.event_id, p.taken_at, p.similar_group, p.best_score, p.picked_best,
@@ -984,7 +985,7 @@ async function similarPhotos(pool, client) {
     WHERE p.preview_path IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
     GROUP BY p.id
     ORDER BY p.picked_best DESC, p.best_score DESC NULLS LAST, p.file_size DESC NULLS LAST, p.id`, [client]);
-  // rows come best-first: the first photo seen of each group is its best one
+  // rows come best-first: the first photo seen of each group is its best one when nothing is picked
   const groups = new Map();
   const singles = [];
   let ungrouped = 0; // photos group_similar.py has not looked at yet
@@ -993,7 +994,11 @@ async function similarPhotos(pool, client) {
     const photo = { ...p, name: path.basename(file), best: false };
     if (group === null) singles.push(photo);
     else if (groups.has(group)) groups.get(group).push(photo);
-    else groups.set(group, [{ ...photo, best: true }]);
+    else groups.set(group, [photo]);
+  }
+  for (const members of groups.values()) {
+    const picked = members.filter((m) => m.picked_best);
+    for (const m of picked.length ? picked : [members[0]]) m.best = true;
   }
   // a group left with one photo (the others were moved to a backup) has nothing similar any more
   for (const [group, members] of groups) {
@@ -1009,21 +1014,41 @@ async function similarPhotos(pool, client) {
     singles: singles.sort(byTime),
   };
 }
-const bestOf = (g) => g.members.find((m) => m.best);
+const bestOfGroup = (g) => g.members.filter((m) => m.best);
 
 app.get('/api/similar', wrap(async (req, res) => {
   res.json(await similarPhotos(await db(), int(req.query.client)));
 }));
 
-// "Make best". Body: { id } picks that photo for its group; { id, auto: true } drops the choice,
-// so the score decides again. One statement, so a group can never end up with two picks.
+// Best photos of a group. Body:
+//   { id }               "Make best": this photo is the only best one of its group
+//   { id, also: true }   "Also best": one more best photo (the ones already best stay best)
+//   { id, also: false }  "Not best": no longer one of the best (a group always keeps at least one)
+//   { id, auto: true }   "Use score instead": forget the choices, the highest score decides
 app.post('/api/similar/best', wrap(async (req, res) => {
   const id = req.body?.id;
   if (!Number.isInteger(id) || id < 1) throw new HttpError(400, 'Pick a photo');
-  const { rowCount } = await (await db()).query(`
-    UPDATE photos SET picked_best = (id = $1 AND NOT $2::boolean)
-    WHERE similar_group = (SELECT similar_group FROM photos WHERE id = $1)`, [id, req.body.auto === true]);
-  if (!rowCount) throw new HttpError(404, 'This photo is not in a group of similar photos');
+  const pool = await db();
+  const group = (await pool.query('SELECT similar_group FROM photos WHERE id = $1', [id])).rows[0]?.similar_group;
+  if (group === undefined || group === null) throw new HttpError(404, 'This photo is not in a group of similar photos');
+  const also = req.body.also;
+  if (also === true || also === false) {
+    await transaction(async (conn) => {
+      // the best ones now: the picked photos, else the highest score (same order as similarPhotos)
+      const members = (await conn.query(`
+        SELECT id, picked_best FROM photos WHERE similar_group = $1 AND preview_path IS NOT NULL
+        ORDER BY picked_best DESC, best_score DESC NULLS LAST, file_size DESC NULLS LAST, id`, [group])).rows;
+      const picked = members.filter((m) => m.picked_best).map((m) => m.id);
+      const best = new Set(picked.length ? picked : members.slice(0, 1).map((m) => m.id));
+      if (also) best.add(id);
+      else if (best.size < 2 && best.has(id)) throw new HttpError(400, 'A group needs at least one best photo. Make another one best first.');
+      else best.delete(id);
+      await conn.query('UPDATE photos SET picked_best = (id = ANY($2::int[])) WHERE similar_group = $1', [group, [...best]]);
+    });
+    return res.json({ ok: true });
+  }
+  await pool.query('UPDATE photos SET picked_best = (id = $1 AND NOT $2::boolean) WHERE similar_group = $3',
+    [id, req.body.auto === true, group]);
   res.json({ ok: true });
 }));
 
@@ -1266,7 +1291,7 @@ app.post('/api/clients/:id/best-group/collect', wrap(async (req, res) => {
   const { groups, singles } = await similarPhotos(pool, id);
   const sharp = (p) => p.keep_blurry || (p.blur_score !== null && p.blur_score >= (p.blur_source === 'face' ? face : photo));
   const open = (p) => p.keep_eyes || (!p.unreadable && (p.blink === null || p.blink < eyes));
-  const ids = [...groups.map(bestOf), ...singles.filter((p) => sharp(p) && open(p))].map((p) => p.id);
+  const ids = [...groups.flatMap(bestOfGroup), ...singles.filter((p) => sharp(p) && open(p))].map((p) => p.id);
   await transaction(async (conn) => {
     await conn.query('INSERT INTO best_groups (client_id) VALUES ($1) ON CONFLICT (client_id) DO UPDATE SET updated_at = now()', [id]);
     await conn.query("DELETE FROM best_group_photos WHERE client_id = $1 AND state = 'auto'", [id]);

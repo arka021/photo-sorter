@@ -8,7 +8,10 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 - **Similar tab:** photos stay in capture-time order. Choosing the best photo only moves the "Best photo" badge;
   no photo or group changes place and the page keeps its scroll position.
-- **Select all best photos** now shows only the best photo of each group (the others are hidden), with
+- **More than one best photo per group:** "+ Also best" adds a photo to the group's best photos, "Not best" takes
+  one out (a group always keeps one), "Make best" makes a photo the only best one, "Use score instead" forgets the
+  choices. All best photos are kept by "Move the rest to Backup" and collected into the Best Photos group.
+- **Select all best photos** now shows only the best photos of each group (the others are hidden), with
   **Show all** to bring them back and **Add to Best Photos group**.
 
 ### Added

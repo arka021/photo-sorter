@@ -816,3 +816,4 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 /* Backup tab */
 .backup-thumb { aspect-ratio: 1; cursor: default; }
 .backup-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.best-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
