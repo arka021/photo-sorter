@@ -4,8 +4,12 @@ with a song or silent (to add a song later in Instagram / Facebook).
 
   - Photos: the client's photos with one label (a sorted folder such as "haldi") or of one person.
     Up to MAX_PHOTOS are picked, spread evenly over the time they were taken.
-  - Each photo is fitted on a blurred copy of itself (so landscape photos fill the screen),
-    slowly zooms in, and crossfades into the next one.
+  - Each photo is fitted on a blurred copy of itself (so landscape photos fill the screen)
+    and crossfades into the next one. No zoom or movement unless an effect is chosen:
+    --effect zoom-in | zoom-out | zoom-in-out | pan-left | pan-right | pan-up | pan-down,
+    with --effect-strength (0.05-0.40), --effect-start and --effect-duration (seconds of the
+    reel). Outside that time the reel looks as it is. The editor's preview uses the same
+    formula (web/client/src/components/ReelEditor.jsx, effectView), so both look the same.
   - The song (an audio file the web app downloaded, e.g. from Jamendo) starts at --start
     seconds and fades out at the end. With --no-music the video gets a silent sound track.
 
@@ -53,7 +57,7 @@ FPS = 30
 MAX_PHOTOS = 12
 MIN_SHOW = 2.2          # seconds each photo is on screen, at least
 FADE = 0.5              # crossfade between photos, seconds
-ZOOM = 0.10             # each photo zooms in by 10 % while it is shown
+EFFECTS = ("zoom-in", "zoom-out", "zoom-in-out", "pan-left", "pan-right", "pan-up", "pan-down")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 
@@ -120,10 +124,10 @@ def open_photo(path, preview):
         return None
 
 
-def make_frame(img):
+def make_frame(img, room=0.0):
     """1080x1920 picture: the photo fitted in the middle over a blurred, darkened fill.
-    Made 15 % bigger than the video so the zoom has room."""
-    bw, bh = int(W * (1 + ZOOM + 0.05)), int(H * (1 + ZOOM + 0.05))
+    room > 0 (an effect is on): made that much bigger, so zooming in stays sharp."""
+    bw, bh = int(W * (1 + room)), int(H * (1 + room))
     bg = ImageOps.fit(img, (bw // 4, bh // 4)).filter(ImageFilter.GaussianBlur(12)).resize((bw, bh))
     bg = Image.blend(bg, Image.new("RGB", bg.size, (0, 0, 0)), 0.35)
     scale = min(bw / img.width, bh / img.height)  # fit, scaling small photos up too
@@ -140,6 +144,26 @@ def song_length(path):
                          encoding="utf-8", errors="replace").stderr
     m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
     return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else None
+
+
+def effect_exprs(effect, start_s):
+    """zoompan expressions (z, x, y) for one photo that starts start_s seconds into the reel.
+    effect = None: the photo as it is. Else the effect runs from effect["start"] for
+    effect["duration"] seconds of the reel (p goes 0 -> 1); outside that time, no effect."""
+    if not effect:
+        return "1", "0", "0"
+    a, length, k = effect["start"], effect["duration"], effect["strength"]
+    t = f"({start_s:.4f}+on/{FPS})"                       # this frame's time in the reel
+    p = f"clip(({t}-{a:.4f})/{length:.4f},0,1)"
+    inside = f"between({t},{a:.4f},{a + length:.4f})"
+    kind = effect["kind"]
+    zoom = {"zoom-in": f"1+{k}*{p}", "zoom-out": f"1+{k}*(1-{p})",
+            "zoom-in-out": f"1+{k}*(1-abs(2*{p}-1))"}.get(kind, f"1+{k}")  # pans: zoomed in, moving
+    fx = {"pan-left": f"(1-{p})", "pan-right": p}.get(kind, "0.5")     # where the view is: 0 left, 1 right
+    fy = {"pan-up": f"(1-{p})", "pan-down": p}.get(kind, "0.5")
+    return (f"if({inside},{zoom},1)",
+            f"(iw-iw/zoom)*if({inside},{fx},0.5)",
+            f"(ih-ih/zoom)*if({inside},{fy},0.5)")
 
 
 def main():
@@ -159,6 +183,10 @@ def main():
                                      "(chosen in the web app's editor); else they are picked automatically")
     ap.add_argument("--raw-audio", action="store_true",
                     help="use the sound exactly as it is (no fades), e.g. a demo reel's own sound")
+    ap.add_argument("--effect", choices=EFFECTS, help="zoom or movement (default: none, photos as they are)")
+    ap.add_argument("--effect-strength", type=float, default=0.15, help="how much: 0.05-0.40 (zoom of 5-40 %%)")
+    ap.add_argument("--effect-start", type=float, default=0.0, help="when the effect starts, seconds of the reel")
+    ap.add_argument("--effect-duration", type=float, help="how long it runs, seconds (default: to the end)")
     args = ap.parse_args()
     if args.client is None and not args.items:
         sys.exit("Give --client, or --items with every picture")
@@ -215,6 +243,15 @@ def main():
     if not photos:
         sys.exit("No photos in this folder")
     print(f"{len(photos)} photos from '{folder}' of {client_name}, song: {song_title}")
+    effect = None
+    if args.effect:
+        a = max(0.0, min(seconds - 0.1, args.effect_start))
+        length = args.effect_duration if args.effect_duration else seconds - a
+        effect = {"kind": args.effect, "strength": round(max(0.05, min(0.40, args.effect_strength)), 3),
+                  "start": a, "duration": max(0.1, min(seconds - a, length))}
+        print(f"Effect: {effect['kind']} {effect['strength'] * 100:.0f} % from {a:.1f} s for {effect['duration']:.1f} s")
+    else:
+        print("Effect: none (photos as they are)")
 
     # where the song starts: keep the whole reel inside the song
     start = max(0.0, args.start)
@@ -232,7 +269,7 @@ def main():
                 print(f"  could not open {path}, skipped")
                 continue
             f = tmp / f"{i:02d}.jpg"
-            make_frame(img).save(f, quality=92)
+            make_frame(img, effect["strength"] + 0.05 if effect else 0.0).save(f, quality=92)
             frames.append(f)
             print(f"  photo {i}/{len(photos)}")
         if not frames:
@@ -262,10 +299,11 @@ def main():
         parts = []
         for i in range(n):
             d = shot_frames[i] if shots else frames_each
-            # slow zoom towards the middle; alternate in and out so it doesn't feel repetitive
-            z = f"1+{ZOOM}*on/{d}" if i % 2 == 0 else f"1+{ZOOM}-{ZOOM}*on/{d}"
+            # when this photo starts in the reel: the same moments as the editor's preview
+            start_s = fb[i] / FPS if shots else i * (show - FADE)
+            z, x, y = effect_exprs(effect, start_s)
             parts.append(
-                f"[{i}:v]zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                f"[{i}:v]zoompan=z='{z}':x='{x}':y='{y}'"
                 f":d={d}:s={W}x{H}:fps={FPS},setsar=1,format=yuv420p[v{i}]"
             )
         fade_out = max(0.0, seconds - 1.5)

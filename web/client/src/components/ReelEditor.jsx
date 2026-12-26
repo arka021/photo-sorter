@@ -6,8 +6,9 @@ import Modal from './Modal.jsx';
 // ---------- the photos of a reel, before the video is made ----------
 // slots = [{ duration, item: { photo: id } | { upload: name } | { frame: 'demo id/NN.jpg' } }]: one
 // photo per slot, in order. A frame is a picture taken from an uploaded demo reel.
-// The live preview plays the reel in the browser straight away (same timing, zoom and fades as
+// The live preview plays the reel in the browser straight away (same timing, effect and fades as
 // the finished video, with the song), so every change can be checked before "Make video".
+// No zoom or movement unless the reel's effect is turned on (draft.effect, this reel only).
 
 export const itemUrl = (item) => (!item ? null : item.upload ? `/api/reel-images/${item.upload}`
   : item.frame ? `/api/template-files/${item.frame.replace('/', '/frames/')}` : previewUrl(item.photo));
@@ -21,7 +22,30 @@ const loadFrames = (id) => {
   return framesCache.get(id);
 };
 const fmtSec = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-const ZOOM = 0.10;
+
+// ---------- effect: zoom or movement, off unless turned on ----------
+// Same formula as ai/make_reel.py (effect_exprs), so the preview and the video look the same.
+export const EFFECT_KINDS = [
+  ['zoom-in', 'Zoom In'], ['zoom-out', 'Zoom Out'], ['zoom-in-out', 'Zoom In + Zoom Out'],
+  ['pan-left', 'Pan Left'], ['pan-right', 'Pan Right'], ['pan-up', 'Pan Up'], ['pan-down', 'Pan Down'],
+];
+export const defaultEffect = (seconds) => ({ on: false, kind: 'zoom-in', strength: 15, start: 0, duration: seconds });
+
+// the view at time t of the reel: zoom z, and where the view sits (fx, fy: 0 = left/top, 1 = right/bottom)
+export function effectView(effect, t) {
+  const none = { z: 1, fx: 0.5, fy: 0.5 };
+  if (!effect?.on) return none;
+  const a = effect.start, len = Math.max(0.1, effect.duration), k = effect.strength / 100;
+  if (t < a || t > a + len) return none; // outside its time: the reel as it is
+  const p = Math.max(0, Math.min(1, (t - a) / len));
+  const z = { 'zoom-in': 1 + k * p, 'zoom-out': 1 + k * (1 - p), 'zoom-in-out': 1 + k * (1 - Math.abs(2 * p - 1)) }[effect.kind] ?? 1 + k;
+  const fx = { 'pan-left': 1 - p, 'pan-right': p }[effect.kind] ?? 0.5;
+  const fy = { 'pan-up': 1 - p, 'pan-down': p }[effect.kind] ?? 0.5;
+  return { z, fx, fy };
+}
+// as a CSS transform of the whole picture: show the part (1/z of it) that starts at (1 - 1/z) * f
+const viewTransform = ({ z, fx, fy }) => (z === 1 ? undefined
+  : `scale(${z}) translate(${-(1 - 1 / z) * fx * 100}%, ${-(1 - 1 / z) * fy * 100}%)`);
 
 export function ReelEditor({ draft, setDraft, song, client, pick, styleId, templates = [] }) {
   const [current, setCurrent] = useState(0);
@@ -59,10 +83,12 @@ export function ReelEditor({ draft, setDraft, song, client, pick, styleId, templ
     setTarget(next >= 0 ? next : Math.min(i + 1, slots.length - 1));
   };
   const filled = draft.slots.filter((s) => s.item).length;
+  const effect = draft.effect || defaultEffect(draft.seconds);
+  const setEffect = (change) => setDraft((d) => ({ ...d, effect: { ...(d.effect || defaultEffect(d.seconds)), ...change } }));
 
   return (
     <div className="reel-editor">
-      <LivePreview slots={draft.slots} starts={starts} fade={draft.fade} song={song} seek={seek} onSlot={setCurrent} />
+      <LivePreview slots={draft.slots} starts={starts} fade={draft.fade} song={song} seek={seek} onSlot={setCurrent} effect={effect} />
       <div className="reel-editor-side">
         <div className="muted small">
           {draft.slots.length} places · {fmtSec(draft.seconds)} {draft.mode === 'demo' ? '· cut like the demo' : '· soft fades'}
@@ -94,6 +120,8 @@ export function ReelEditor({ draft, setDraft, song, client, pick, styleId, templ
           ))}
         </div>
       </div>
+      <EffectPanel effect={effect} total={starts.length ? starts[starts.length - 1] + draft.slots[draft.slots.length - 1].duration : draft.seconds}
+        onChange={setEffect} onTry={(time) => setSeek({ time, n: Date.now() })} />
       <DemoBoxes templates={templates} styleId={styleId} target={target} slots={draft.slots} onPick={putFrame} />
       {filling && (
         <DemoFill styleId={styleId} onClose={() => setFilling(false)}
@@ -115,8 +143,10 @@ export function ReelEditor({ draft, setDraft, song, client, pick, styleId, templ
 
 // ---------- live preview in the browser ----------
 
-function LivePreview({ slots, starts, fade, song, seek, onSlot }) {
+function LivePreview({ slots, starts, fade, song, seek, onSlot, effect }) {
   const total = slots.reduce((a, s) => a + s.duration, 0);
+  // shape of each picture: photos close to 9:16 fill the screen, others sit in the middle (as in the video)
+  const [shapes, setShapes] = useState({});
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   const clock = useRef({ at: 0, t: 0 });
@@ -190,9 +220,6 @@ function LivePreview({ slots, starts, fade, song, seek, onSlot }) {
     const s = slots[i];
     if (!s) return null;
     const local = t - starts[i];
-    const dur = s.duration + (i < slots.length - 1 ? fade : 0);
-    const p = Math.max(0, Math.min(1, local / dur));
-    const scale = i % 2 === 0 ? 1 + ZOOM * p : 1 + ZOOM - ZOOM * p;
     let opacity = 0;
     if (i === idx) opacity = i > 0 && fade > 0 && local < fade ? local / fade : 1;
     if (i === idx - 1 && fade > 0 && t - starts[idx] < fade) opacity = 1;
@@ -200,10 +227,15 @@ function LivePreview({ slots, starts, fade, song, seek, onSlot }) {
     if (!url) {
       return <div key={`${i}-empty`} className="lp-layer lp-empty" style={{ opacity, zIndex: i }}>Place {i + 1}: no picture yet</div>;
     }
+    const fill = shapes[url] !== undefined && Math.abs(shapes[url] - 9 / 16) < 0.12;
     return (
       <div key={`${i}-${url}`} className="lp-layer" style={{ opacity, zIndex: i }}>
-        <div className="lp-bg" style={{ backgroundImage: `url(${url})` }} />
-        <img src={url} alt="" style={{ transform: `scale(${scale})` }} />
+        {/* the effect moves the whole picture, blurred fill included, like the video */}
+        <div className="lp-view" style={{ transform: viewTransform(effectView(effect, t)) }}>
+          <div className="lp-bg" style={{ backgroundImage: `url(${url})` }} />
+          <img src={url} alt="" className={fill ? 'fill' : undefined}
+            onLoad={(e) => { const r = e.currentTarget.naturalWidth / e.currentTarget.naturalHeight; setShapes((m) => (m[url] === r ? m : { ...m, [url]: r })); }} />
+        </div>
       </div>
     );
   };
@@ -226,12 +258,65 @@ function LivePreview({ slots, starts, fade, song, seek, onSlot }) {
           const r = e.currentTarget.getBoundingClientRect();
           goTo(((e.clientX - r.left) / r.width) * total);
         }}>
+          {effect?.on && <span className="lp-effect" title="Effect" style={{ left: `${(effect.start / total) * 100}%`, width: `${(Math.min(effect.duration, total - effect.start) / total) * 100}%` }} />}
           {starts.slice(1).map((st, i) => <span key={i} className="lp-cut" style={{ left: `${(st / total) * 100}%` }} />)}
           <div className="lp-fill" style={{ width: `${(t / total) * 100}%` }} />
         </div>
         <span className="muted small lp-time">{fmtSec(t)} / {fmtSec(total)}</span>
       </div>
       <div className="muted small lp-note">{song?.preview ? `♫ ${song.title}` : 'No song chosen'} · live preview, the video is made with full-size photos</div>
+    </div>
+  );
+}
+
+// ---------- effect panel: below the editor ----------
+
+function EffectPanel({ effect, total, onChange, onTry }) {
+  const max = Math.max(0.5, +total.toFixed(1));
+  const start = Math.min(effect.start, max - 0.5);
+  const duration = Math.min(effect.duration, +(max - start).toFixed(1));
+  const set = (change) => {
+    const next = { ...effect, start, duration, ...change };
+    next.duration = Math.max(0.5, Math.min(next.duration, +(max - next.start).toFixed(1))); // stays inside the reel
+    onChange(next);
+  };
+  return (
+    <div className="reel-effects">
+      <div className="reel-effects-head">
+        <b>Effects</b>
+        <div className="seg" role="group" aria-label="Effects">
+          <button className={!effect.on ? 'on' : ''} onClick={() => onChange({ on: false })}>Off</button>
+          <button className={effect.on ? 'on' : ''} onClick={() => { set({ on: true }); onTry(start); }}>On</button>
+        </div>
+        <span className="muted small">{effect.on
+          ? 'Only this reel. Outside the chosen time the photos are shown as they are.'
+          : 'Off: every photo is shown as it is, no zoom or movement.'}</span>
+      </div>
+      {effect.on && (
+        <>
+          <div className="chips">
+            {EFFECT_KINDS.map(([id, label]) => (
+              <button key={id} className={`chip ${effect.kind === id ? 'on' : ''}`} onClick={() => { set({ kind: id }); onTry(start); }}>{label}</button>
+            ))}
+          </div>
+          <div className="effect-sliders">
+            <label className="effect-slider">
+              <span>Intensity <b>{effect.strength} %</b></span>
+              <input type="range" min="5" max="40" step="1" value={effect.strength} onChange={(e) => set({ strength: Number(e.target.value) })} />
+            </label>
+            <label className="effect-slider">
+              <span>Start <b>{start.toFixed(1)} s</b></span>
+              <input type="range" min="0" max={+(max - 0.5).toFixed(1)} step="0.1" value={start}
+                onChange={(e) => set({ start: Number(e.target.value) })} onMouseUp={() => onTry(start)} />
+            </label>
+            <label className="effect-slider">
+              <span>Duration <b>{duration.toFixed(1)} s</b></span>
+              <input type="range" min="0.5" max={+(max - start).toFixed(1)} step="0.1" value={duration}
+                onChange={(e) => set({ duration: Number(e.target.value) })} onMouseUp={() => onTry(start)} />
+            </label>
+          </div>
+        </>
+      )}
     </div>
   );
 }

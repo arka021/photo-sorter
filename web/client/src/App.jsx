@@ -9,6 +9,7 @@ import EventPage, { UndatedPage } from './pages/Event.jsx';
 import { PersonPage, SearchPage } from './pages/People.jsx';
 import SettingsPage from './pages/Settings.jsx';
 import ReelsPage from './pages/Reels.jsx';
+import ZoomReelPage from './pages/ZoomReel.jsx';
 import GuestQRPage from './pages/GuestQR.jsx';
 import SortedPage from './pages/Sorted.jsx';
 import { THEMES, useTheme } from './theme.js';
@@ -18,6 +19,7 @@ const NAV = [
   ['/search', 'Search by face', 'search'],
   ['/sorted', 'Sorted folders', 'grid'],
   ['/reels', 'Reels', 'film'],
+  ['/zoom-reel', 'Infinite Zoom', 'play'],
   ['/guest-qr', 'Guest QR', 'qr'],
   ['/settings', 'Settings', 'settings'],
 ];
@@ -90,6 +92,7 @@ export default function App() {
             <Route path="/person/:cluster" element={<PersonPage />} />
             <Route path="/sorted" element={<SortedPage />} />
             <Route path="/reels" element={<ReelsPage />} />
+            <Route path="/zoom-reel" element={<ZoomReelPage />} />
             <Route path="/guest-qr" element={<GuestQRPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             {/* old addresses */}

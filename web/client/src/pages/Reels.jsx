@@ -193,6 +193,7 @@ function MakeReel({ job, music, setMusic, player, onMade, style, setStyle, templ
         method: 'POST',
         body: {
           ...base, soundTemplate: soundDemo?.id, items: draft?.slots.map((x) => x.item),
+          effect: draft?.effect?.on ? draft.effect : null, // this reel's effect; none unless turned on
           music: song ? {
             id: song.id, title: song.title, artist: song.artist, preview: song.preview,
             image: song.image, start: Number(song.start) || 0, source: song.source, inVideo: favSong && favInVideo,

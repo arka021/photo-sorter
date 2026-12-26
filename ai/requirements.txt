@@ -7,3 +7,4 @@ torch
 open-clip-torch
 facenet-pytorch
 imageio-ffmpeg
+opencv-python-headless>=5.1

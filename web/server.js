@@ -894,7 +894,7 @@ const jobStatus = () => ({
   clientId: job.clientId, clientName: job.clientName, steps: job.steps, stepIndex: job.stepIndex,
   done: job.done, total: job.total, photoCount: job.photoCount, percent: percent(),
   result: job.result, error: job.error, startedAt: job.startedAt, endedAt: job.endedAt, exitCode: job.exitCode,
-  importId: job.importId, status: job.status, folder: job.folder, prescan: job.prescan,
+  importId: job.importId, status: job.status, folder: job.folder, prescan: job.prescan, zoom: job.zoom ? { preview: job.zoom.preview, file: job.zoom.file } : null,
   bytesDone: job.bytesDone, bytesTotal: job.prescan?.bytes_total ?? null, currentFile: job.currentFile,
   errors: job.errorsBefore + job.stepErrors, activeSeconds: activeSeconds(), summary: job.summary,
   ...speed(),
@@ -1031,7 +1031,7 @@ function startJob(meta, tasks) {
     clientId: meta.clientId ?? null, clientName: meta.clientName ?? null,
     steps: tasks.map((t, i) => ({ id: t.id, label: t.label, state: i < startIndex ? 'done' : 'waiting' })), stepIndex: -1,
     done: 0, total: 0, photoCount: meta.prescan?.photos_total ?? 0, result: null, error: null,
-    startedAt: meta.startedAt ?? new Date().toISOString(), endedAt: null, exitCode: null, log: [], stopped: false, reelMusic: null,
+    startedAt: meta.startedAt ?? new Date().toISOString(), endedAt: null, exitCode: null, log: [], stopped: false, reelMusic: null, zoom: null,
     importId: meta.importId ?? null, status: 'running', folder: meta.folder ?? null, prescan: meta.prescan ?? null,
     bytesDone: meta.bytesDone ?? 0, currentFile: null, errorsBefore: meta.errors ?? 0, stepErrors: 0, samples: [],
     activeSeconds: meta.activeSeconds ?? 0, activeSince: Date.now(), summary: null,
@@ -1752,7 +1752,18 @@ app.delete('/api/favorites/:id', wrap(async (req, res) => {
 }));
 app.use('/api/favorite-files', express.static(FAV_DIR, { fallthrough: false }));
 
-// Make the video. Body: { client, label | person, seconds, template?, templateSound?, items?, music? }
+// the reel's zoom / movement, chosen in the editor: none unless it is turned on
+// effect = { on, kind, strength (5-40 %), start, duration (seconds of the reel) }
+const REEL_EFFECTS = ['zoom-in', 'zoom-out', 'zoom-in-out', 'pan-left', 'pan-right', 'pan-up', 'pan-down'];
+function reelEffectArgs(effect) {
+  if (!effect?.on) return [];
+  if (!REEL_EFFECTS.includes(effect.kind)) throw new HttpError(400, 'Unknown effect');
+  const num = (v, lo, hi) => Math.max(lo, Math.min(hi, Number(v) || 0));
+  return ['--effect', effect.kind, '--effect-strength', String(num(effect.strength, 5, 40) / 100),
+    '--effect-start', String(num(effect.start, 0, 600)), '--effect-duration', String(num(effect.duration, 0.1, 600))];
+}
+
+// Make the video. Body: { client, label | person, seconds, template?, templateSound?, items?, music?, effect? }
 //  - items: the photos chosen in the editor, in order (else they are picked automatically)
 //  - template + templateSound: the demo's own sound goes INTO the video, as it is
 //  - music from Favorites with inVideo: that song goes into the video
@@ -1767,6 +1778,7 @@ app.post('/api/reels', wrap(async (req, res) => {
   else if (pick) args.push('--label', pick.label);
   const what = !pick ? 'mix' : pick.person !== undefined ? 'person' : pick.label;
   if (style) args.push('--template', path.join(TEMPLATES_DIR, style.id));
+  args.push(...reelEffectArgs(req.body?.effect));
 
   const items = await reelItems(pool, req.body?.items);
   if (!client && !items) throw new HttpError(400, 'Choose the pictures of the reel first');
@@ -1842,6 +1854,121 @@ app.post('/api/reels/delete', wrap(async (req, res) => {
   fs.rmSync(full.replace(/\.mp4$/i, '.json'), { force: true });
   res.json({ ok: true });
 }));
+
+// ---------- Infinite Zoom Reel: one continuous nested zoom through 10-20 photos ----------
+// ai/zoom_layout.py works out each photo's 4:3 crop (faces kept whole) and where the next
+// photo's card sits (a plain spot, away from faces); ai/infinite_zoom.py draws the video.
+// The page can move any crop or card by hand; those are sent back and kept.
+// Previews (270x480) go to a temp folder; the export goes to reels/<client>/ like other reels.
+
+const ZOOM_PREVIEWS = path.join(os.tmpdir(), 'photo-sorter-zoom-previews');
+const ZOOM_MUSIC = path.join(REEL_UPLOADS, 'zoom-music');
+const ZOOM_MIN = 10, ZOOM_MAX = 20;
+const ZOOM_AUDIO = { 'audio/mpeg': '.mp3', 'audio/mp3': '.mp3', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/aac': '.aac',
+  'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav', 'audio/ogg': '.ogg', 'audio/flac': '.flac', 'audio/x-flac': '.flac' };
+const safeFileName = (text) => String(text).replace(/[<>:"/\\|?*]/g, '_').trim() || 'reel';
+
+// the photos of a folder or person, with name and whether the original is still on disk
+app.get('/api/zoom-reels/photos', wrap(async (req, res) => {
+  const pool = await db();
+  const clientId = int(req.query.client);
+  const pick = req.query.person !== undefined && req.query.person !== '' ? { person: int(req.query.person) } : { label: String(req.query.label || '') };
+  if (pick.label === '') throw new HttpError(400, 'Choose a folder');
+  const list = await folderPhotos(pool, clientId, pick);
+  const rows = (await pool.query('SELECT id, path FROM photos WHERE id = ANY($1)', [list.map((p) => p.id)])).rows;
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  res.json({
+    photos: list.map((p) => {
+      const r = byId.get(p.id);
+      return { id: p.id, name: path.basename(r.path.replace(/\\/g, '/')), taken: p.taken_at, original: fs.existsSync(r.path) };
+    }),
+  });
+}));
+
+// items from the page: [{ id, crop?: [fx, fy, fw], card?: [x, y] }] in reel order, checked
+function zoomItems(items, { min = 2 } = {}) {
+  if (!Array.isArray(items) || items.length < min) throw new HttpError(400, `Pick at least ${min} photos`);
+  if (items.length > ZOOM_MAX) throw new HttpError(400, `Pick at most ${ZOOM_MAX} photos`);
+  const nums = (v, n, lo, hi) => Array.isArray(v) && v.length === n && v.every((x) => Number.isFinite(Number(x)) && x >= lo && x <= hi);
+  return items.map((it) => ({
+    id: int(it?.id),
+    ...(nums(it?.crop, 3, 0, 1) ? { crop: it.crop.map(Number) } : {}),
+    ...(nums(it?.card, 2, 0, 1080) ? { card: it.card.map(Number) } : {}),
+  }));
+}
+
+function runZoomLayout(items) {
+  const file = path.join(os.tmpdir(), `photo-sorter-zoom-layout-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`);
+  fs.writeFileSync(file, JSON.stringify(items));
+  return new Promise((resolve, reject) => {
+    execFile(PYTHON, ['zoom_layout.py', '--input', file], { cwd: AI_DIR, timeout: 2 * 60 * 1000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        fs.rmSync(file, { force: true });
+        if (err) return reject(new HttpError(400, (stderr || err.message).trim().split('\n').pop()));
+        try { resolve(JSON.parse(stdout)); } catch { reject(new HttpError(500, 'Could not read the layout')); }
+      });
+  });
+}
+
+// crop and card of every photo: what the page moved by hand is kept, the rest is automatic
+app.post('/api/zoom-reels/layout', wrap(async (req, res) => {
+  res.json({ layout: await runZoomLayout(zoomItems(req.body?.items)) });
+}));
+
+// an optional song: kept in reel-uploads/zoom-music/
+app.post('/api/zoom-reels/music', express.raw({ type: 'audio/*', limit: '80mb' }), wrap(async (req, res) => {
+  const ext = ZOOM_AUDIO[String(req.get('content-type')).split(';')[0]];
+  if (!ext || !req.body?.length) throw new HttpError(400, 'Choose a music file (MP3, M4A, WAV, OGG or FLAC)');
+  fs.mkdirSync(ZOOM_MUSIC, { recursive: true });
+  const name = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+  fs.writeFileSync(path.join(ZOOM_MUSIC, name), req.body);
+  res.json({ music: name });
+}));
+
+// make the preview (preview: true, 270x480) or the full video
+app.post('/api/zoom-reels/render', wrap(async (req, res) => {
+  if (job.running) throw new HttpError(409, `"${job.title}" is still running`);
+  const pool = await db();
+  const preview = !!req.body?.preview;
+  const items = zoomItems(req.body?.items, { min: ZOOM_MIN });
+  const client = (await pool.query('SELECT id, name FROM clients WHERE id = $1', [int(req.body?.client)])).rows[0];
+  if (!client) throw new HttpError(400, 'This client no longer exists');
+  const found = (await pool.query('SELECT count(*)::int AS n FROM photos WHERE id = ANY($1) AND client_id = $2', [items.map((i) => i.id), client.id])).rows[0].n;
+  if (found !== new Set(items.map((i) => i.id)).size) throw new HttpError(400, 'A photo of this reel no longer exists');
+  const speed = Math.max(0.5, Math.min(2, Number(req.body?.speed) || 1));
+  const music = req.body?.music ? String(req.body.music) : null;
+  if (music && (!/^[\w-]+\.(mp3|m4a|aac|wav|ogg|flac)$/.test(music) || !fs.existsSync(path.join(ZOOM_MUSIC, music)))) {
+    throw new HttpError(400, 'The music file is missing, choose it again');
+  }
+
+  for (const f of fs.readdirSync(os.tmpdir())) { // layouts of earlier renders
+    if (/^photo-sorter-zoom-render-\d+\.json$/.test(f)) fs.rmSync(path.join(os.tmpdir(), f), { force: true });
+  }
+  const layoutFile = path.join(os.tmpdir(), `photo-sorter-zoom-render-${Date.now()}.json`);
+  fs.writeFileSync(layoutFile, JSON.stringify(items));
+  const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+  let out;
+  if (preview) {
+    fs.mkdirSync(ZOOM_PREVIEWS, { recursive: true });
+    for (const f of fs.readdirSync(ZOOM_PREVIEWS)) fs.rmSync(path.join(ZOOM_PREVIEWS, f), { force: true }); // only the newest is kept
+    out = path.join(ZOOM_PREVIEWS, `preview-${stamp}.mp4`);
+  } else {
+    const dir = path.join(REELS_DIR, safeFileName(client.name));
+    fs.mkdirSync(dir, { recursive: true });
+    const what = String(req.body?.folder || 'photos').slice(0, 60);
+    out = path.join(dir, `${safeFileName(`infinite zoom - ${what}`)} - ${stamp}.mp4`);
+  }
+  const args = ['infinite_zoom.py', '--layout', layoutFile, '--speed', String(speed), '--out', out];
+  if (preview) args.push('--preview');
+  if (music) args.push('--music', path.join(ZOOM_MUSIC, music));
+  startJob(
+    { kind: 'zoomreel', title: preview ? 'Infinite zoom preview' : `Making an infinite zoom reel (${items.length} photos)`, clientId: client.id, clientName: client.name },
+    [{ id: 'zoom', label: preview ? 'Making the preview' : 'Making the video', args }],
+  );
+  job.zoom = { preview, file: preview ? path.basename(out) : path.relative(REELS_DIR, out).split(path.sep).join('/'), layoutFile };
+  res.json(jobStatus());
+}));
+app.use('/api/zoom-reels/preview-file', express.static(ZOOM_PREVIEWS, { fallthrough: false, maxAge: 0 }));
 
 // ---------- guest photo delivery (guest_app/): the QR code guests scan with their phone ----------
 // The guest app (FastAPI, port GUEST_PORT) is a separate program; this only shows its QR codes.
