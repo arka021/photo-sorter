@@ -37,9 +37,7 @@ from progress import Progress
 from scan_exif import client_filter, load_config
 
 RAW_EXTENSIONS = {".nef", ".cr2", ".cr3", ".arw", ".dng", ".orf", ".raf", ".rw2"}
-ROOT = Path(__file__).resolve().parent.parent
-WORK_DIR = ROOT / "work"
-PREVIEW_DIR = ROOT / "previews"
+from paths import PREVIEW_DIR, WORK_DIR  # Data/previews, Data/work
 WORK_SIZE = 1600       # longest side of the work copy
 WORK_QUALITY = 90
 PREVIEW_SIZE = 512

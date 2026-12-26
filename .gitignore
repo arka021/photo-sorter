@@ -1,47 +1,47 @@
+# Only Application/ (code), README.md and CHANGELOG.md go to GitHub.
+
+# ---- photos and everything made from them (never upload) ----
+Clients/
+Data/
+
 # ---- secrets and local settings ----
 .env
 .env.*
 app-settings.json
 .claude/settings.local.json
+Application/guest_app/secrets/
 
 # ---- installed / built (made again with pip install, npm install, npm run build) ----
-ai/venv/
-ai/models/
+Application/ai/venv/
 **/__pycache__/
 *.pyc
-web/node_modules/
-web/client/node_modules/
-web/client/dist/
+Application/backend/node_modules/
+Application/frontend/node_modules/
+Application/frontend/dist/
 
-# ---- client photos and everything made from them (never upload) ----
+# ---- left over from before Application/ + Clients/ + Data/ (moved there, then removed) ----
 previews/
 sorted/
 duplicates_backup/
 review_backup/
 backup/
+backups/
 albums/
 edited/
 reels/
 templates/
 favorites/
 reel-uploads/
-
-# ---- guest app: selfies, QR codes with live links, backups ----
-guest_app/tmp_selfies/
-guest_app/qr/
-guest_app/secrets/
-backups/
-*.dump
-
-# ---- old copies, big videos, OS files ----
+work/
 backup-before-redesign/
+
+# ---- big videos, documents, OS files ----
 *.mp4
 *.mov
+*.dump
 Thumbs.db
 desktop.ini
 .DS_Store
-work/
-
 
 # ---- safety net: never upload these, wherever they are ----
 venv/
@@ -64,4 +64,4 @@ node_modules/
 *.raf
 *.rw2
 # pictures that belong to the web app itself may go here
-!web/client/public/**
+!Application/frontend/public/**

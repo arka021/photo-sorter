@@ -44,8 +44,8 @@ EXIF_TAGS = [
 
 
 def load_config():
-    project_root = Path(__file__).resolve().parent.parent
-    load_dotenv(project_root / ".env")
+    from paths import ENV_FILE
+    load_dotenv(ENV_FILE)
     return {
         "host": os.getenv("POSTGRES_HOST", "localhost"),
         "port": int(os.getenv("POSTGRES_PORT", "5432")),

@@ -42,8 +42,8 @@ from psycopg2.extras import execute_values
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-SELFIE_DIR = APP_DIR / "tmp_selfies"
-PREVIEW_DIR = (db.ROOT / "previews").resolve()  # the photo sorter's 512 px copies
+SELFIE_DIR = db.GUEST_DIR / "selfies"  # Data/guest/selfies
+PREVIEW_DIR = db.PREVIEW_DIR.resolve()  # the photo sorter's 512 px copies (Data/previews)
 
 GUEST_HOST = os.getenv("GUEST_HOST", "127.0.0.1")
 GUEST_PORT = int(os.getenv("GUEST_PORT", "8000"))
@@ -151,7 +151,7 @@ def receive_selfie(
         raise HTTPException(400, "Please tick the consent box first.")
 
     data = read_selfie(selfie)
-    SELFIE_DIR.mkdir(exist_ok=True)
+    SELFIE_DIR.mkdir(parents=True, exist_ok=True)
     path = SELFIE_DIR / (secrets.token_hex(16) + ".jpg")  # random: no guest name in it, impossible to guess
     path.write_bytes(data)
     try:

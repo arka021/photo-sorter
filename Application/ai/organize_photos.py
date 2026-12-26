@@ -33,7 +33,8 @@ import psycopg2
 
 from scan_exif import client_filter, load_config
 
-OUTPUT_DIR = Path(__file__).resolve().parent.parent / "sorted"
+from paths import ROOT
+OUTPUT_DIR = ROOT / "sorted"
 
 # which photos go into the review folders (scores: see quality_check.py)
 # sharpness lower than this = blurry; whole photos (no faces) score higher than faces do

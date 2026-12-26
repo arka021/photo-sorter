@@ -32,7 +32,7 @@ from PIL import Image
 from find_duplicates import UnionFind
 from scan_exif import client_filter, load_config
 
-SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
+from paths import SCHEMA  # Application/database/schema.sql
 
 BURST_SECONDS = 5     # longest pause between two shots of one burst
 SIMILAR = 16          # phash distance (0 = identical, unrelated photos are usually 20+).

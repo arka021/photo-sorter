@@ -14,8 +14,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent  # the photo-sorter folder
-AI_DIR = ROOT / "ai"
+AI_DIR = Path(__file__).resolve().parent.parent / "ai"  # Application/ai
 if str(AI_DIR) not in sys.path:
     sys.path.insert(0, str(AI_DIR))  # so the existing ai/ code can be imported
 
@@ -23,8 +22,9 @@ import psycopg2  # noqa: E402  (imported after the sys.path line on purpose)
 import psycopg2.extras  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 from scan_exif import load_config  # noqa: E402  same settings as every ai/ script
+from paths import DATA_DIR, ENV_FILE, GUEST_DIR, PREVIEW_DIR  # noqa: E402,F401  folders (ai/paths.py)
 
-load_dotenv(ROOT / ".env")  # now, so GUEST_PORT, STUDIO_NAME, ... are there as soon as db is imported
+load_dotenv(ENV_FILE)  # now, so GUEST_PORT, STUDIO_NAME, ... are there as soon as db is imported
 
 
 @contextmanager

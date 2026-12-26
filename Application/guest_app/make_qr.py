@@ -5,7 +5,7 @@ Make the QR code of an event: guests scan it with their phone camera and the eve
 
     e.g. .\\ai\\venv\\Scripts\\python.exe guest_app\\make_qr.py test https://some-words.trycloudflare.com --open
 
-Saves guest_app/qr/<slug>.png (the QR with the event name under it) and prints the link.
+Saves Data/guest/qr/<slug>.png (the QR with the event name under it) and prints the link.
 --open shows the picture straight away. The address must be https: phone cameras only open
 in the browser on https pages (localhost works only on the PC itself).
 """
@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 import db  # same database and .env as the guest app
 
 APP_DIR = Path(__file__).resolve().parent
-QR_DIR = APP_DIR / "qr"
+QR_DIR = db.GUEST_DIR / "qr"  # Data/guest/qr
 
 
 def font(size):
@@ -61,7 +61,7 @@ def make(slug, base_url):
         draw.text(((sheet.width - draw.textlength(text, font=f)) / 2, y), text, fill="black", font=f)
         y += h + gap
 
-    QR_DIR.mkdir(exist_ok=True)
+    QR_DIR.mkdir(parents=True, exist_ok=True)
     out = QR_DIR / f"{slug}.png"
     sheet.save(out)
     print(f"Link: {link}")

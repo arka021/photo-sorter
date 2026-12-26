@@ -8,25 +8,15 @@
 
 import express from 'express';
 import pg from 'pg';
-import dotenv from 'dotenv';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-dotenv.config({ path: path.join(ROOT, '.env') });
-
-const AI_DIR = path.join(ROOT, 'ai');
-const SORTED_DIR = path.join(ROOT, 'sorted');
-const BACKUP_DIR = path.join(ROOT, 'duplicates_backup');
-const REVIEW_BACKUP_DIR = path.join(ROOT, 'review_backup'); // blurry / closed-eye photos the user moved away
-const SIMILAR_BACKUP_DIR = path.join(ROOT, 'backup', 'similar'); // Backup > Similar: not the best of their group
-const PREVIEW_DIR = path.join(ROOT, 'previews');
-const REELS_DIR = path.join(ROOT, 'reels');
-const ALBUMS_DIR = path.join(ROOT, 'albums'); // written by ai/export_album.py
-const TEMPLATES_DIR = path.join(ROOT, 'templates');
+import {
+  ROOT, AI_DIR, SORTED_DIR, BACKUP_DIR, REVIEW_BACKUP_DIR, SIMILAR_BACKUP_DIR, PREVIEW_DIR, REELS_DIR, ALBUMS_DIR,
+  TEMPLATES_DIR, SCHEMA_FILE, CLIENT_DIST, FOLDER_RULES, SETTINGS_FILE, REEL_UPLOADS, FAV_DIR, GUEST_APP_DIR, GUEST_QR_DIR,
+} from './config/paths.js'; // every folder (and .env) in one place
 const VENV_PY = process.platform === 'win32'
   ? path.join(AI_DIR, 'venv', 'Scripts', 'python.exe')
   : path.join(AI_DIR, 'venv', 'bin', 'python');
@@ -52,7 +42,7 @@ pool.on('error', (e) => console.error('db pool error:', e.message));
 // "IF NOT EXISTS", so existing data is never touched.
 let schemaReady = null;
 async function db() {
-  schemaReady ??= pool.query(fs.readFileSync(path.join(ROOT, 'db', 'schema.sql'), 'utf8'));
+  schemaReady ??= pool.query(fs.readFileSync(SCHEMA_FILE, 'utf8'));
   try {
     await schemaReady;
   } catch (e) {
@@ -64,7 +54,6 @@ async function db() {
 
 const app = express();
 app.use(express.json());
-const CLIENT_DIST = path.join(ROOT, 'web', 'client', 'dist'); // React build (npm run build)
 app.use(express.static(CLIENT_DIST));
 
 class HttpError extends Error {
@@ -92,7 +81,7 @@ const folderDir = (clientDir, label) => path.join(clientDir, ...(folderParts(lab
 // read again when the file changes, so the folder lists match what classify_events.py makes
 let folderRules = { mtime: 0, names: [] };
 function ruleFolderNames() {
-  const file = path.join(ROOT, 'ai', 'folder_rules.json');
+  const file = FOLDER_RULES;
   try {
     const mtime = fs.statSync(file).mtimeMs;
     if (mtime !== folderRules.mtime) {
@@ -2101,7 +2090,6 @@ app.get('/api/pipeline/stream', (req, res) => {
 // The song is remembered next to the reel: reels/<client>/<name>.json.
 // Reels are written to reels/<client>/<folder> - <song> - <time>.mp4.
 
-const SETTINGS_FILE = path.join(ROOT, 'app-settings.json');
 function appSettings() {
   try { return JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); } catch { return {}; }
 }
@@ -2381,8 +2369,6 @@ app.use('/api/template-files', express.static(TEMPLATES_DIR, { fallthrough: fals
 // client, or a new uploaded image) and shows a live preview; POST /api/reels then makes the video
 // with exactly those photos (items).
 
-const REEL_UPLOADS = path.join(ROOT, 'reel-uploads');
-const FAV_DIR = path.join(ROOT, 'favorites');
 const FADE = 0.5;       // same numbers as ai/make_reel.py
 const MIN_SHOW = 2.2;
 const MAX_PHOTOS = 12;
@@ -2755,8 +2741,7 @@ app.use('/api/zoom-reels/preview-file', express.static(ZOOM_PREVIEWS, { fallthro
 // The guest app (FastAPI, port GUEST_PORT) is a separate program; this only shows its QR codes.
 // The phone address comes from the running Cloudflare quick tunnel, which tells its own address on
 // its local metrics port (127.0.0.1:20241-20245/quicktunnel), so the QR is right even after it changes.
-const GUEST_DIR = path.join(ROOT, 'guest_app');
-const GUEST_QR_DIR = path.join(GUEST_DIR, 'qr');
+const GUEST_DIR = GUEST_APP_DIR;
 const GUEST_PORT = Number(process.env.GUEST_PORT || 8000);
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 

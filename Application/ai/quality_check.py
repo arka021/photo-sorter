@@ -34,8 +34,8 @@ from face_engine import WORK_SIZE
 from scan_exif import client_filter, load_config
 from scan_faces import open_upright
 
-SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
-MODEL = Path(__file__).resolve().parent / "models" / "face_landmarker.task"
+from paths import MODELS_DIR, SCHEMA
+MODEL = MODELS_DIR / "face_landmarker.task"
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"

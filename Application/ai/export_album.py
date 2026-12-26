@@ -25,7 +25,7 @@ from analyze_photos import load_image
 from organize_photos import safe_name
 from scan_exif import load_config
 
-ALBUMS_DIR = Path(__file__).resolve().parent.parent / "albums"
+from paths import ALBUMS_DIR  # Data/albums
 MANIFEST = "album.json"
 PAGE = (2339, 1654)   # A4 landscape at 200 dpi
 MARGIN = 90

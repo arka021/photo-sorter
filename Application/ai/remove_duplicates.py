@@ -20,7 +20,8 @@ import psycopg2
 
 from scan_exif import client_filter, load_config
 
-BACKUP_DIR = Path(__file__).resolve().parent.parent / "duplicates_backup"
+from paths import ROOT
+BACKUP_DIR = ROOT / "duplicates_backup"
 
 
 def main():

@@ -1,0 +1,17 @@
+{
+  "name": "photo-sorter-backend",
+  "version": "1.1.1",
+  "private": true,
+  "description": "Photo Sorter web server (Node + Express): API for clients, events, people, duplicates, similar photos, backups, reels and the AI pipeline.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^5.1.0",
+    "pg": "^8.13.1"
+  }
+}

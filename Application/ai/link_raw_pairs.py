@@ -20,7 +20,7 @@ import psycopg2
 
 from scan_exif import client_filter, load_config, split_pairs
 
-PREVIEW_DIR = (Path(__file__).resolve().parent.parent / "previews").resolve()
+from paths import PREVIEW_DIR  # Data/previews
 
 
 def main():

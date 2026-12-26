@@ -19,8 +19,8 @@ needs to be installed.
 Usage (from the ai folder, venv active):
     python make_reel.py --client 3 --label haldi --song-file C:/temp/song.mp3 [--start 42] [--seconds 30]
     python make_reel.py --client 3 --person 7 --no-music
-    python make_reel.py --client 3 --label haldi --no-music --template ../templates/<id>
-    python make_reel.py --items list.json --name "My reels" --no-music --template ../templates/<id>
+    python make_reel.py --client 3 --label haldi --no-music --template ../../Data/templates/<id>
+    python make_reel.py --items list.json --name "My reels" --no-music --template ../../Data/templates/<id>
         (no client: every picture comes from --items, e.g. pictures of demo reels or uploads)
 
 With --template (a folder made by analyze_template.py from a demo reel) the reel copies the
@@ -49,8 +49,7 @@ from analyze_photos import ORIENTATION, RAW_EXTENSIONS
 from exif_tool import exiftool
 from scan_exif import load_config
 
-ROOT = Path(__file__).resolve().parent.parent
-REELS_DIR = ROOT / "reels"
+from paths import REELS_DIR  # Data/reels
 
 W, H = 1080, 1920
 FPS = 30
