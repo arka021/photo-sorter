@@ -2,72 +2,61 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased] - New folder layout and client folders
+## [1.2.0] - 2026-12-26
 
-### Folder layout
-- The code is in `Application/` (backend, frontend, ai, guest_app, database, docker-compose.yml, .env); generated
-  files are in `Data/` (previews, work copies, models, reels, albums, templates, favorites, guest selfies and QR
-  codes, database backups). Stored preview and work paths were rewritten, so nothing has to be made again.
-- The backend is split MVC style: `config/`, `models/`, `controllers/`, `routes/`, `services/`, and a short `server.js`.
-  Every route, answer and page stays the same.
-- Run commands: `cd Application/backend && npm start` (build first with `cd Application/frontend && npm run build`);
-  database: `cd Application && docker compose up -d`.
+New folder layout (code, client photos and generated files apart), client folders that replace `sorted/` and
+the backup folders, and the Similar tab with Backup and Restore.
 
-### Client folders (replace sorted/ and the backup folders)
-- `Clients/<client>/` has one folder per event with photos, `People/<name>/` (hard links) and `Backup/Similar`,
-  `Backup/Duplicate`, `Backup/Blur`. It is built on import and kept up to date after every move, rename and
-  restore. Same-drive photos are hard links; photos from another drive are SHA-256-checked copies, after a free
-  space check. Source folders and memory cards are only read.
-- Moving to backup (Similar, Duplicates, Review) moves the file from its event folder into `Backup/`; Restore moves
-  it back. Read-only files from a camera card are handled.
+### Breaking: new folder layout and run commands
+- The code is in `Application/` (backend, frontend, ai, guest_app, database, docker-compose.yml, .env). Client
+  photos are in `Clients/`, generated files in `Data/` (previews, work copies, models, reels, albums, templates,
+  favorites, guest selfies and QR codes, database backups). `Clients/` and `Data/` are never in Git.
+  Stored preview and work paths were rewritten, so nothing has to be made again.
+- Run commands: database `cd Application` then `docker compose up -d`; app `cd Application/frontend`,
+  `npm run build`, then `cd ../backend`, `npm start`; guest app `cd Application/guest_app`, then
+  `../ai/venv/Scripts/python.exe main.py`. `.env` moved to `Application/.env`.
+- The backend is split MVC style (`config/`, `models/`, `controllers/`, `routes/`, `services/`, a short
+  `server.js`); `web/package.json` became `Application/backend/package.json` and `Application/frontend/package.json`.
+  Every route, API answer and page stays the same.
+
+### Client folders (replace sorted/, duplicates_backup/, review_backup/ and backup/)
+- `Clients/<client>/` has one folder per event that has photos (`Gaye Holud/`, `Wedding/`, ..., `Unsorted/`),
+  `People/<name>/` and `Backup/Similar`, `Backup/Duplicate`, `Backup/Blur`. It is built on import and kept up to
+  date after every move, rename and restore (`ai/client_folders.py`).
+- Photos on the same drive are hard links and `People/` is all hard links, so they take no extra space. Photos from
+  another drive are copies checked with SHA-256, after a free-space check: with too little space nothing changes.
+  Source folders and memory cards are only read, never moved or deleted.
+- A photo is either in its event folder or in `Backup/`, never both; **Restore** moves it back to its event folder.
+  Read-only files from a camera card are handled.
 - Same client names get `Name (2)/`, same file names get `name (2).jpg`, so nothing is overwritten.
-- Existing clients were moved over without losing manual choices; the old `sorted/` copies were removed only where
+- Existing clients were moved over without losing manual choices. Old `sorted/` copies were removed only where
   an identical file (same file or same SHA-256) is in `Clients/`.
-- "Export sorted folder" is now **Update client folder**, the Sorted folders page is **Client folders**.
-- Settings > "Move all duplicates to backup" with Apply now uses the same move as the Duplicates tab (with Restore);
+- "Export sorted folder" is now **Update client folder**; the Sorted folders page is **Client folders**.
+- Settings > "Move all duplicates to backup" with Apply uses the same move as the Duplicates tab (with Restore);
   `remove_duplicates.py` only lists the groups. `organize_photos.py` was removed.
-- Album export works again for RAW files (export_album.py imported a helper that no longer existed).
 
-## Similar tab and Backup
+### Similar tab
+- Photos stay in capture-time order; choosing the best photo only moves the "Best photo" badge, and the page keeps
+  its scroll position. The top area (counts and buttons) stays visible while scrolling.
+- **More than one best photo per group:** "+ Also best", "Not best", "Make best" and "Use score instead".
+- **Counts:** similar groups, photos in them, photos with nothing similar, total photos and best photos selected.
+  The app's own suggestion shows as **Suggested** and counts only after **Accept**.
+- **Select all best photos** shows only the best photos (with **Show all**) and **Add to Best Photos group**.
+- **Keep all best photos** moves every other photo of the groups to Backup > Similar after one confirmation, so
+  photos in groups − best photos = photos moved. The confirm box shows that sum, the people who would have no photo
+  left (with **View these photos first**) and every file that cannot be moved, with its name, reason and full path.
+  A summary afterwards lists moved and not moved files. The earlier "only photo of a person" rule is removed.
 
-### People and backups
-- A person whose photos have **all** moved to a backup (Similar, Duplicates or Blurry / eyes) is hidden from
-  People, the People count, face search and the sorted folder. A person with other photos left stays, with a
-  lower photo count. Their number and name are kept: cleanups no longer delete the name, and regrouping faces
-  (cluster_faces.py) starts new numbers after theirs, so **Restore** brings the person back unchanged.
-- Duplicates and Review moves now keep a snapshot of the photo (row, faces, album places, ...) like Backup >
-  Similar, and keep its preview. The **Backup** tab has three folders (Similar, Duplicates, Blurry / eyes), each
-  with Restore. Photos moved before this version have no snapshot and show "No Restore".
-- After any move, the photo's links in sorted/<client>/ are removed and empty folders (people/<name>) deleted;
-  Restore puts the links back.
+### Backup and Restore
+- **Backup** tab with three folders, **Similar**, **Duplicates** and **Blurry / eyes**, each with **Restore**:
+  the photo comes back with the same id, faces (same person number and name), folder, similar group, album places
+  and guest matches. Photos moved before this version have no snapshot and show "No Restore".
+- A person whose photos have **all** moved to Backup is hidden from People, the People count, face search and the
+  client folder; with other photos left they stay with a lower count. Names are kept, so Restore brings the
+  person back unchanged.
 
-### Changed
-
-- **Similar tab:** photos stay in capture-time order. Choosing the best photo only moves the "Best photo" badge;
-  no photo or group changes place and the page keeps its scroll position.
-- **More than one best photo per group:** "+ Also best" adds a photo to the group's best photos, "Not best" takes
-  one out (a group always keeps one), "Make best" makes a photo the only best one, "Use score instead" forgets the
-  choices. All best photos are kept by "Move the rest to Backup" and collected into the Best Photos group.
-- **Select all best photos** now shows only the best photos of each group (the others are hidden), with
-  **Show all** to bring them back and **Add to Best Photos group**.
-
-### Added
-
-- **Counts on the Similar tab:** similar groups, photos in them and best photos selected, updated at once; each
-  group shows its photo count and whether a best photo is selected. The app's own suggestion is shown as
-  **Suggested** and counts only after **Accept** (or **Select all best photos**, which accepts every suggestion).
-- **Keep all best photos** (enabled once every group has a selected best photo, else it shows how many groups are
-  left) moves **every** other photo of the groups to Backup > Similar after one confirmation, so
-  photos in groups − best photos = photos moved = the Backup > Similar count. The confirm box shows that sum,
-  how many people will have no photo left (with **View these photos first**), and which files cannot be moved
-  now and why (drive not connected, folder missing). After the move a summary lists planned / moved / not moved,
-  each file that stayed in place with its reason (e.g. open in another program), and the new Backup count.
-  The earlier rule that kept "the only photo of a person in a group" is removed.
-- (replaced by Keep all best photos) Move the rest to Backup on the Similar tab: after confirming the count, every photo that is not the best of
-  its group is moved (never deleted) to `backup/similar/`, RAW companions with it.
-- **Backup tab** with a **Similar** folder, group by group, and **Restore**: the file goes back to its original
-  path and the photo comes back into the app with the same id, faces, folder, similar group, album places and
-  guest matches (all kept in `similar_backups`).
+### Fixed
+- Album export works again, RAW files included (`export_album.py` imported a helper that no longer existed).
 
 ## [1.1.2] - 2026-12-26
 
