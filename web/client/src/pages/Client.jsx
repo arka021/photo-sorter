@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, deleteClient, fmtBytes, fmtDay, fmtNum, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
@@ -6,6 +6,9 @@ import Loader from '../components/Loader.jsx';
 import PeopleGrid from '../components/PeopleGrid.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
+import { AlbumsTab } from './Albums.jsx';
+import { blurParam, ReviewTab, UncheckedNotice, useReview } from './Review.jsx';
+import { SimilarTab, useSimilar } from './Similar.jsx';
 
 export default function ClientPage() {
   const { id } = useParams();
@@ -13,7 +16,18 @@ export default function ClientPage() {
   const tab = params.get('tab') || 'events';
   const { job, finished, openExport } = useJob();
   const [changed, setChanged] = useState(0);
-  const client = useApi(`/api/clients/${id}`, `${finished}-${changed}`);
+  const [collecting, setCollecting] = useState(false);
+  const [collected, setCollected] = useState(0);
+  const review = useReview(id, finished); // blur scores, for the Blurry tab and its count
+  const similar = useSimilar(id, finished); // burst groups, for the Similar tab and its count
+  // events leave out what is in the Blurry tab; wait until the slider stops before asking again
+  const wanted = blurParam(review.limits);
+  const [blur, setBlur] = useState(wanted);
+  useEffect(() => {
+    const timer = setTimeout(() => setBlur(wanted), 300);
+    return () => clearTimeout(timer);
+  }, [wanted]);
+  const client = useApi(`/api/clients/${id}?blur=${blur}`, `${finished}-${changed}-${collected}`);
   const navigate = useNavigate();
   const reload = () => setChanged((n) => n + 1);
 
@@ -26,6 +40,21 @@ export default function ClientPage() {
     }
   };
 
+  // Best Photos group: uses the same limits as the Blurry and Review sliders
+  const collectBest = async () => {
+    setCollecting(true);
+    try {
+      const { face, photo, eyes } = review.limits;
+      await api(`/api/clients/${id}/best-group/collect`, { method: 'POST', body: { face, photo, eyes } });
+      setCollected((n) => n + 1);
+      setParams({ tab: 'albums' }, { replace: true });
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setCollecting(false);
+    }
+  };
+
   const remove = async (c) => {
     if (await deleteClient(c)) navigate('/');
   };
@@ -35,11 +64,14 @@ export default function ClientPage() {
   return (
     <Loader state={client}>
       {(c) => {
-        const imported = c.photos + c.backups;
+        const imported = c.photos + c.backups + c.review_backups;
         const tabs = [
           ['events', 'Events', c.events.length],
           ['people', 'People', c.people],
           ['duplicates', 'Duplicates', c.dup_groups],
+          ['similar', 'Similar', similar.state.data?.groups.length],
+          ['blurry', 'Blurry', review.lists?.blurry.found.length],
+          ['albums', 'Albums', c.albums],
         ];
         return (
           <>
@@ -49,10 +81,15 @@ export default function ClientPage() {
                 <h1>{c.name}</h1>
                 <p className="sub">
                   {fmtNum(imported)} photos imported, {fmtNum(c.photos)} kept, {plural(c.backups, 'duplicate')} in backup
+                  {c.review_backups > 0 && `, ${fmtNum(c.review_backups)} moved from Review`}
                 </p>
               </div>
               <div className="head-actions">
                 <button className="btn danger big" disabled={busy} title="Delete this client (original photos are kept)" onClick={() => remove(c)}><Icon name="trash" size={17} /> Delete</button>
+                {!c.best_group && (
+                  <button className="btn big" disabled={busy || collecting} onClick={collectBest}
+                    title="The best photo of each similar group, plus sharp single photos with open eyes">Create Best Photos group</button>
+                )}
                 <button className="btn green big" disabled={job.running} onClick={exportFolder}
                   title={job.running ? `Wait for "${job.title}" to finish` : `Build ${c.sortedPath}`}>
                   <Icon name="download" size={17} /> Export sorted folder
@@ -73,9 +110,33 @@ export default function ClientPage() {
               ))}
             </div>
 
+            {tab === 'events' && review.lists?.blurry.found.length > 0 && (
+              <div className="notice">
+                {plural(review.lists.blurry.found.length, 'blurry photo')} not shown here. <Link to="?tab=blurry" replace><u>Open the Blurry tab</u></Link>
+              </div>
+            )}
             {tab === 'events' && <EventsTab client={c} onChanged={reload} />}
             {tab === 'people' && <PeopleTab clientId={c.id} refresh={finished} />}
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
+            {tab === 'similar' && (
+              <Loader state={similar.state}>
+                {(data) => <SimilarTab key={id} data={data} onChanged={similar.reload} />}
+              </Loader>
+            )}
+            {tab === 'albums' && (
+              <AlbumsTab key={id} client={c} refresh={`${finished}-${collected}`} onCollect={collectBest} collecting={collecting} onChanged={reload} />
+            )}
+            {tab === 'blurry' && (
+              <Loader state={review.state}>
+                {(data) => (
+                  <>
+                    <UncheckedNotice count={data.unchecked} />
+                    <ReviewTab key={id} tab="blurry" lists={review.lists.blurry} limits={review.limits} setLimits={review.setLimits}
+                      onChanged={() => { review.reload(); reload(); }} />
+                  </>
+                )}
+              </Loader>
+            )}
           </>
         );
       }}

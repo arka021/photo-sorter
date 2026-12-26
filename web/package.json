@@ -1,6 +1,6 @@
 {
   "name": "photo-sorter-web",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "private": true,
   "description": "React + Node.js web app for Photo Sorter: browse events, people and duplicates, and run the AI pipeline.",
   "type": "module",

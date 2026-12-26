@@ -8,6 +8,7 @@ import ClientPage from './pages/Client.jsx';
 import EventPage, { UndatedPage } from './pages/Event.jsx';
 import { PersonPage, SearchPage } from './pages/People.jsx';
 import SettingsPage from './pages/Settings.jsx';
+import ReviewPage from './pages/Review.jsx';
 import ReelsPage from './pages/Reels.jsx';
 import ZoomReelPage from './pages/ZoomReel.jsx';
 import GuestQRPage from './pages/GuestQR.jsx';
@@ -17,6 +18,7 @@ import { THEMES, useTheme } from './theme.js';
 const NAV = [
   ['/', 'Clients', 'folder'],
   ['/search', 'Search by face', 'search'],
+  ['/review', 'Review', 'eye'],
   ['/sorted', 'Sorted folders', 'grid'],
   ['/reels', 'Reels', 'film'],
   ['/zoom-reel', 'Infinite Zoom', 'play'],
@@ -90,6 +92,7 @@ export default function App() {
             <Route path="/event/:id" element={<EventPage />} />
             <Route path="/search" element={<SearchPage />} />
             <Route path="/person/:cluster" element={<PersonPage />} />
+            <Route path="/review" element={<ReviewPage />} />
             <Route path="/sorted" element={<SortedPage />} />
             <Route path="/reels" element={<ReelsPage />} />
             <Route path="/zoom-reel" element={<ZoomReelPage />} />

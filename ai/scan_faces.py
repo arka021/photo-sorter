@@ -28,6 +28,19 @@ from face_engine import FaceEngine
 from progress import Progress
 from scan_exif import client_filter, load_config
 
+
+def open_upright(original: str, preview: str) -> Image.Image:
+    """The original photo, upright, decoded at about 1600 px (RAW: the JPEG inside it).
+    Falls back to the preview if the original is gone. Used by quality_check.py."""
+    from analyze_photos import picture  # noqa: PLC0415  (only needed here)
+
+    try:
+        img, _size = picture(Path(original).read_bytes(), Path(original))
+        return img
+    except Exception as e:  # noqa: BLE001
+        print(f"  original not readable ({e}), using preview: {original}")
+        return Image.open(preview)
+
 SAVE_EVERY = 20
 
 

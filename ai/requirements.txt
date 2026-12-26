@@ -7,4 +7,8 @@ torch
 open-clip-torch
 facenet-pytorch
 imageio-ffmpeg
-opencv-python-headless>=5.1
+# quality_check.py: blurry photos (OpenCV) and closed eyes (MediaPipe).
+# Use the "contrib" OpenCV because MediaPipe installs that one itself; adding
+# opencv-python or opencv-python-headless too would overwrite the same cv2 files.
+opencv-contrib-python
+mediapipe>=1.5.0

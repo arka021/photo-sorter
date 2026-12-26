@@ -21,8 +21,10 @@ dotenv.config({ path: path.join(ROOT, '.env') });
 const AI_DIR = path.join(ROOT, 'ai');
 const SORTED_DIR = path.join(ROOT, 'sorted');
 const BACKUP_DIR = path.join(ROOT, 'duplicates_backup');
+const REVIEW_BACKUP_DIR = path.join(ROOT, 'review_backup'); // blurry / closed-eye photos the user moved away
 const PREVIEW_DIR = path.join(ROOT, 'previews');
 const REELS_DIR = path.join(ROOT, 'reels');
+const ALBUMS_DIR = path.join(ROOT, 'albums'); // written by ai/export_album.py
 const TEMPLATES_DIR = path.join(ROOT, 'templates');
 const VENV_PY = process.platform === 'win32'
   ? path.join(AI_DIR, 'venv', 'Scripts', 'python.exe')
@@ -45,19 +47,16 @@ const pool = new pg.Pool({
 });
 pool.on('error', (e) => console.error('db pool error:', e.message));
 
-let schemaReady = false;
+// Bring the database up to date once, on first use. Every statement in db/schema.sql is
+// "IF NOT EXISTS", so existing data is never touched.
+let schemaReady = null;
 async function db() {
-  if (!schemaReady) {
-    // tables only the web app needs (also in db/schema.sql)
-    await pool.query('CREATE TABLE IF NOT EXISTS people (cluster INT PRIMARY KEY, name TEXT NOT NULL)');
-    await pool.query(`CREATE TABLE IF NOT EXISTS duplicate_backups (
-      id SERIAL PRIMARY KEY,
-      client_id INT REFERENCES clients(id) ON DELETE CASCADE,
-      original_path TEXT NOT NULL,
-      backup_path TEXT NOT NULL,
-      file_size BIGINT,
-      moved_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    schemaReady = true;
+  schemaReady ??= pool.query(fs.readFileSync(path.join(ROOT, 'db', 'schema.sql'), 'utf8'));
+  try {
+    await schemaReady;
+  } catch (e) {
+    schemaReady = null; // e.g. the database was not started yet: try again next time
+    throw e;
   }
   return pool;
 }
@@ -109,7 +108,7 @@ app.get('/api/health', async (_req, res) => {
   const info = {
     python: PYTHON,
     root: ROOT,
-    folders: { previews: PREVIEW_DIR, sorted: SORTED_DIR, backup: BACKUP_DIR },
+    folders: { previews: PREVIEW_DIR, sorted: SORTED_DIR, backup: BACKUP_DIR, reviewBackup: REVIEW_BACKUP_DIR },
     platform: process.platform,
   };
   try {
@@ -151,6 +150,16 @@ app.get('/api/clients', wrap(async (_req, res) => {
   res.json(rows.map((c) => ({ ...c, covers: c.covers || [], exported: fs.existsSync(sortedDirOf(c.name)) })));
 }));
 
+// ?blur=<face limit>,<photo limit>: the photos that are in the Blurry tab with these slider
+// values, so the event pages can leave them out. Photos marked "Keep" are not blurry.
+function blurrySql(req, alias) {
+  if (!req.query.blur) return 'false';
+  const limits = String(req.query.blur).split(',').map(Number);
+  if (limits.length !== 2 || !limits.every(Number.isFinite)) throw new HttpError(400, 'Bad blur limits');
+  return `(${alias}.blur_score IS NOT NULL AND NOT ${alias}.keep_blurry AND ${alias}.blur_score <
+    CASE WHEN ${alias}.blur_source = 'face' THEN ${limits[0]}::float8 ELSE ${limits[1]}::float8 END)`;
+}
+
 app.get('/api/clients/:id', wrap(async (req, res) => {
   const pool = await db();
   const id = int(req.params.id);
@@ -158,6 +167,9 @@ app.get('/api/clients/:id', wrap(async (req, res) => {
     SELECT c.id, c.name, c.created_at,
            (SELECT count(*) FROM photos p WHERE p.client_id = c.id)::int AS photos,
            (SELECT count(*) FROM duplicate_backups b WHERE b.client_id = c.id)::int AS backups,
+           (SELECT count(*) FROM review_backups b WHERE b.client_id = c.id)::int AS review_backups,
+           (SELECT count(*) FROM albums a WHERE a.client_id = c.id)::int AS albums,
+           EXISTS (SELECT 1 FROM best_groups g WHERE g.client_id = c.id) AS best_group,
            ${DUP_GROUPS_OF_CLIENT} AS dup_groups,
            (SELECT count(DISTINCT f.person_cluster) FROM faces f JOIN photos p ON p.id = f.photo_id
              WHERE p.client_id = c.id)::int AS people
@@ -165,17 +177,17 @@ app.get('/api/clients/:id', wrap(async (req, res) => {
   if (!client) throw new HttpError(404, 'Client not found');
   const events = (await pool.query(`
     SELECT e.id, e.label, e.started_at, e.ended_at,
-           (SELECT count(*) FROM photos p WHERE p.event_id = e.id)::int AS photos,
+           (SELECT count(*) FROM photos p WHERE p.event_id = e.id AND NOT ${blurrySql(req, 'p')})::int AS photos,
            (SELECT array_agg(id) FROM (SELECT p2.id FROM photos p2
-              WHERE p2.event_id = e.id AND p2.preview_path IS NOT NULL
+              WHERE p2.event_id = e.id AND p2.preview_path IS NOT NULL AND NOT ${blurrySql(req, 'p2')}
               ORDER BY p2.taken_at, p2.id LIMIT 6) s) AS samples
     FROM events e WHERE e.client_id = $1 ORDER BY e.started_at`, [id])).rows;
   const noEvent = (await pool.query(`
     SELECT count(*)::int AS photos,
            (SELECT array_agg(id) FROM (SELECT p2.id FROM photos p2
-              WHERE p2.client_id = $1 AND p2.event_id IS NULL AND p2.preview_path IS NOT NULL
+              WHERE p2.client_id = $1 AND p2.event_id IS NULL AND p2.preview_path IS NOT NULL AND NOT ${blurrySql(req, 'p2')}
               ORDER BY p2.id LIMIT 6) s) AS samples
-    FROM photos WHERE client_id = $1 AND event_id IS NULL`, [id])).rows[0];
+    FROM photos p WHERE p.client_id = $1 AND p.event_id IS NULL AND NOT ${blurrySql(req, 'p')}`, [id])).rows[0];
   res.json({
     ...client,
     exported: fs.existsSync(sortedDirOf(client.name)),
@@ -243,7 +255,8 @@ app.post('/api/clients/:id/reveal', wrap(async (req, res) => {
 app.get('/api/events/:id', wrap(async (req, res) => {
   const { rows } = await (await db()).query(`
     SELECT e.id, e.label, e.started_at, e.ended_at, e.client_id, c.name AS client_name,
-           (SELECT count(*) FROM photos p WHERE p.event_id = e.id)::int AS photos
+           (SELECT count(*) FROM photos p WHERE p.event_id = e.id AND NOT ${blurrySql(req, 'p')})::int AS photos,
+           (SELECT count(*) FROM photos p WHERE p.event_id = e.id AND ${blurrySql(req, 'p')})::int AS hidden
     FROM events e LEFT JOIN clients c ON c.id = e.client_id WHERE e.id = $1`, [int(req.params.id)]);
   if (!rows[0]) throw new HttpError(404, 'Event not found');
   res.json(rows[0]);
@@ -284,6 +297,7 @@ app.get('/api/photos', wrap(async (req, res) => {
   else if (req.query.event) add('p.event_id = ?', int(req.query.event));
   if (req.query.person) add('p.id IN (SELECT photo_id FROM faces WHERE person_cluster = ?)', int(req.query.person));
   if (req.query.label) add('p.event_id IN (SELECT id FROM events WHERE label = ?)', String(req.query.label));
+  if (req.query.blur) where.push(`NOT ${blurrySql(req, 'p')}`);
   if (req.query.q) add('p.path ILIKE ?', `%${req.query.q}%`);
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const limit = Math.min(int(req.query.limit) || 120, 500);
@@ -822,6 +836,317 @@ app.post('/api/pick-folder', (_req, res) => {
   });
 });
 
+// ---------- review: blurry photos and closed eyes (scores from ai/quality_check.py) ----------
+
+const KEEP_COLUMN = { blurry: 'keep_blurry', eyes: 'keep_eyes' }; // tab -> column; also the allowed tabs
+
+function reviewRequest(body) {
+  if (!Object.hasOwn(KEEP_COLUMN, body?.tab)) throw new HttpError(400, 'Unknown tab');
+  const ids = Array.isArray(body.ids) ? [...new Set(body.ids)] : [];
+  if (!ids.length || !ids.every((id) => Number.isInteger(id) && id > 0)) throw new HttpError(400, 'Pick at least one photo');
+  return { tab: body.tab, ids };
+}
+
+// Every checked photo with its scores. The page applies the thresholds itself, so moving a
+// slider is instant. blink = the most closed eye of any main face (0 open, 1 closed).
+app.get('/api/review', wrap(async (req, res) => {
+  const client = int(req.query.client);
+  const pool = await db();
+  const { rows } = await pool.query(`
+    SELECT p.id, p.path, p.client_id, c.name AS client_name, p.blur_score, p.blur_source,
+           p.keep_blurry, p.keep_eyes,
+           max(greatest(f.blink_left, f.blink_right)) AS blink,
+           (count(*) FILTER (WHERE f.eye_status = 'unreadable'))::int AS unreadable
+    FROM photos p LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN faces f ON f.photo_id = p.id
+    WHERE p.quality_checked_at IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
+    GROUP BY p.id, c.name ORDER BY p.id`, [client]);
+  const unchecked = (await pool.query(`
+    SELECT count(*)::int AS n FROM photos
+    WHERE quality_checked_at IS NULL AND ($1::int IS NULL OR client_id = $1)`, [client])).rows[0].n;
+  res.json({ unchecked, photos: rows.map(({ path: file, ...p }) => ({ ...p, name: path.basename(file) })) });
+}));
+
+// "Keep": the result was wrong. Body: { tab, ids, keep } (keep: false undoes it).
+app.post('/api/review/keep', wrap(async (req, res) => {
+  const { tab, ids } = reviewRequest(req.body);
+  const { rowCount } = await (await db()).query(
+    `UPDATE photos SET ${KEEP_COLUMN[tab]} = $1 WHERE id = ANY($2::int[])`, [req.body.keep !== false, ids]);
+  res.json({ ok: true, updated: rowCount });
+}));
+
+// Move photos to review_backup/. Nothing is ever deleted: the file is moved unchanged and
+// review_backups remembers where it came from. Body: { tab, ids, confirm: true }; the page
+// only sends confirm after the user said yes.
+app.post('/api/review/move', wrap(async (req, res) => {
+  const { tab, ids } = reviewRequest(req.body);
+  if (req.body.confirm !== true) throw new HttpError(400, 'Confirm before moving photos');
+  const pool = await db();
+  const photos = (await pool.query(
+    'SELECT id, path, preview_path, file_size, client_id FROM photos WHERE id = ANY($1::int[]) ORDER BY id', [ids])).rows;
+  if (!photos.length) throw new HttpError(404, 'These photos were already moved');
+  // a job without a client id works on every client
+  if (job.running && (job.clientId === null || photos.some((p) => p.client_id === job.clientId))) {
+    throw new HttpError(409, `Wait for "${job.title}" to finish first`);
+  }
+
+  fs.mkdirSync(REVIEW_BACKUP_DIR, { recursive: true });
+  const moved = [];
+  const skipped = [];
+  for (const p of photos) {
+    const name = path.basename(p.path);
+    const dest = path.join(REVIEW_BACKUP_DIR, `${p.id}_${name}`);
+    const conn = await pool.connect();
+    let fileMoved = false;
+    try {
+      if (!fs.existsSync(p.path)) throw new Error('file not found');
+      if (fs.existsSync(dest)) throw new Error('a file with this name is already in review_backup');
+      await conn.query('BEGIN');
+      await conn.query(
+        'INSERT INTO review_backups (client_id, original_path, backup_path, file_size, reason) VALUES ($1, $2, $3, $4, $5)',
+        [p.client_id, p.path, dest, p.file_size, tab],
+      );
+      await conn.query('DELETE FROM photos WHERE id = $1', [p.id]); // only the database row; faces cascade
+      moveFile(p.path, dest);
+      fileMoved = true;
+      await conn.query('COMMIT');
+    } catch (e) {
+      await conn.query('ROLLBACK').catch(() => {});
+      if (fileMoved) moveFile(dest, p.path); // the database did not save it: put the photo back
+      skipped.push(`${name}: ${e.message}`);
+      continue;
+    } finally {
+      conn.release();
+    }
+    moved.push(p.id);
+    if (p.preview_path) fs.rmSync(p.preview_path, { force: true });
+  }
+  res.json({ ok: !skipped.length, moved, skipped });
+}));
+
+// ---------- similar photos: burst groups and their best photo (ai/group_similar.py) ----------
+
+// { groups: [{ group_id, members }], singles, ungrouped }. members[0] is the best photo: the one
+// the user picked, else the highest score. singles = photos with nothing similar.
+async function similarPhotos(pool, client) {
+  const { rows } = await pool.query(`
+    SELECT p.id, p.path, p.client_id, p.event_id, p.taken_at, p.similar_group, p.best_score, p.picked_best,
+           p.blur_score, p.blur_source, p.keep_blurry, p.keep_eyes, p.exposure_score,
+           max(greatest(f.blink_left, f.blink_right)) AS blink,
+           (count(*) FILTER (WHERE f.eye_status = 'unreadable'))::int AS unreadable
+    FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
+    WHERE p.preview_path IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
+    GROUP BY p.id
+    ORDER BY p.picked_best DESC, p.best_score DESC NULLS LAST, p.file_size DESC NULLS LAST, p.id`, [client]);
+  const groups = new Map();
+  const singles = [];
+  let ungrouped = 0; // photos group_similar.py has not looked at yet
+  for (const { path: file, similar_group: group, ...p } of rows) {
+    if (p.exposure_score === null) ungrouped++;
+    const photo = { ...p, name: path.basename(file) };
+    if (group === null) singles.push(photo);
+    else if (groups.has(group)) groups.get(group).push(photo);
+    else groups.set(group, [photo]);
+  }
+  // a group left with one photo (the others were moved to a backup) has nothing similar any more
+  for (const [group, members] of groups) {
+    if (members.length > 1) continue;
+    singles.push(members[0]);
+    groups.delete(group);
+  }
+  const byTime = (a, b) => String(a.taken_at ?? '9').localeCompare(String(b.taken_at ?? '9')) || a.id - b.id;
+  return {
+    ungrouped,
+    groups: [...groups].map(([group_id, members]) => ({ group_id, members })).sort((a, b) => byTime(a.members[0], b.members[0])),
+    singles: singles.sort(byTime),
+  };
+}
+
+app.get('/api/similar', wrap(async (req, res) => {
+  res.json(await similarPhotos(await db(), int(req.query.client)));
+}));
+
+// "Make best". Body: { id } picks that photo for its group; { id, auto: true } drops the choice,
+// so the score decides again. One statement, so a group can never end up with two picks.
+app.post('/api/similar/best', wrap(async (req, res) => {
+  const id = req.body?.id;
+  if (!Number.isInteger(id) || id < 1) throw new HttpError(400, 'Pick a photo');
+  const { rowCount } = await (await db()).query(`
+    UPDATE photos SET picked_best = (id = $1 AND NOT $2::boolean)
+    WHERE similar_group = (SELECT similar_group FROM photos WHERE id = $1)`, [id, req.body.auto === true]);
+  if (!rowCount) throw new HttpError(404, 'This photo is not in a group of similar photos');
+  res.json({ ok: true });
+}));
+
+// ---------- Best Photos group and albums ----------
+
+// run fn(conn) as one transaction
+async function transaction(fn) {
+  const conn = await (await db()).connect();
+  try {
+    await conn.query('BEGIN');
+    const result = await fn(conn);
+    await conn.query('COMMIT');
+    return result;
+  } catch (e) {
+    await conn.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    conn.release();
+  }
+}
+
+async function needClient(conn, id) {
+  const client = (await conn.query('SELECT id, name FROM clients WHERE id = $1', [id])).rows[0];
+  if (!client) throw new HttpError(404, 'Client not found');
+  return client;
+}
+
+// photo ids from the browser: no repeats, all of this client
+async function clientPhotoIds(conn, clientId, input) {
+  const ids = Array.isArray(input) ? [...new Set(input)] : [];
+  if (!ids.length || !ids.every((id) => Number.isInteger(id) && id > 0)) throw new HttpError(400, 'Pick at least one photo');
+  const { rows } = await conn.query('SELECT id FROM photos WHERE client_id = $1 AND id = ANY($2::int[])', [clientId, ids]);
+  if (rows.length !== ids.length) throw new HttpError(400, 'Some photos are no longer in this client. Reload the page.');
+  return ids;
+}
+
+const withName = ({ path: file, ...p }) => ({ ...p, name: path.basename(file) });
+
+app.get('/api/clients/:id/best-group', wrap(async (req, res) => {
+  const pool = await db();
+  const id = int(req.params.id);
+  const exists = (await pool.query('SELECT 1 FROM best_groups WHERE client_id = $1', [id])).rowCount > 0;
+  const { rows } = await pool.query(`
+    SELECT p.id, p.path, p.taken_at, g.state FROM best_group_photos g JOIN photos p ON p.id = g.photo_id
+    WHERE g.client_id = $1 ORDER BY p.taken_at NULLS LAST, p.id`, [id]);
+  const photos = rows.map(withName);
+  res.json({ exists, photos: photos.filter((p) => p.state !== 'removed'), removed: photos.filter((p) => p.state === 'removed') });
+}));
+
+// Collect the group: the best photo of every similar group, plus single photos that are sharp
+// and have open eyes (a face whose eyes could not be measured does not count as open).
+// Body: { face, photo, eyes } = the limits of the Review sliders. "Keep" there means the photo
+// is fine. Photos added or removed by hand stay as they are.
+app.post('/api/clients/:id/best-group/collect', wrap(async (req, res) => {
+  const limits = ['face', 'photo', 'eyes'].map((k) => req.body?.[k]);
+  if (!limits.every(Number.isFinite)) throw new HttpError(400, 'Bad limits');
+  const [face, photo, eyes] = limits;
+  const id = int(req.params.id);
+  const pool = await db();
+  await needClient(pool, id);
+  const { groups, singles } = await similarPhotos(pool, id);
+  const sharp = (p) => p.keep_blurry || (p.blur_score !== null && p.blur_score >= (p.blur_source === 'face' ? face : photo));
+  const open = (p) => p.keep_eyes || (!p.unreadable && (p.blink === null || p.blink < eyes));
+  const ids = [...groups.map((g) => g.members[0]), ...singles.filter((p) => sharp(p) && open(p))].map((p) => p.id);
+  await transaction(async (conn) => {
+    await conn.query('INSERT INTO best_groups (client_id) VALUES ($1) ON CONFLICT (client_id) DO UPDATE SET updated_at = now()', [id]);
+    await conn.query("DELETE FROM best_group_photos WHERE client_id = $1 AND state = 'auto'", [id]);
+    await conn.query(`INSERT INTO best_group_photos (client_id, photo_id) SELECT $1, unnest($2::int[])
+      ON CONFLICT (client_id, photo_id) DO NOTHING`, [id, ids]);
+  });
+  res.json({ ok: true, collected: ids.length });
+}));
+
+// Add or remove by hand. Body: { ids, add: true | false }
+app.post('/api/clients/:id/best-group/photos', wrap(async (req, res) => {
+  const id = int(req.params.id);
+  await transaction(async (conn) => {
+    await needClient(conn, id);
+    const ids = await clientPhotoIds(conn, id, req.body?.ids);
+    await conn.query('INSERT INTO best_groups (client_id) VALUES ($1) ON CONFLICT (client_id) DO UPDATE SET updated_at = now()', [id]);
+    await conn.query(`INSERT INTO best_group_photos (client_id, photo_id, state) SELECT $1, unnest($2::int[]), $3
+      ON CONFLICT (client_id, photo_id) DO UPDATE SET state = excluded.state`, [id, ids, req.body.add === false ? 'removed' : 'added']);
+  });
+  res.json({ ok: true });
+}));
+
+const ALBUM_SQL = `
+  SELECT a.id, a.client_id, a.name, a.cover_photo_id, a.updated_at, a.exported_at, a.export_path,
+         (SELECT count(*) FROM album_photos ap WHERE ap.album_id = a.id)::int AS photo_count,
+         coalesce(a.cover_photo_id, (SELECT ap.photo_id FROM album_photos ap WHERE ap.album_id = a.id
+                                     ORDER BY ap.position LIMIT 1)) AS cover
+  FROM albums a`;
+const albumInfo = ({ export_path: dir, exported_at: at, updated_at: updated, ...a }) => ({
+  ...a,
+  folder: dir && fs.existsSync(dir) ? dir : null,
+  status: !at || !dir || !fs.existsSync(dir) ? 'new' : at < updated ? 'changed' : 'exported',
+});
+
+app.get('/api/clients/:id/albums', wrap(async (req, res) => {
+  const { rows } = await (await db()).query(`${ALBUM_SQL} WHERE a.client_id = $1 ORDER BY a.id DESC`, [int(req.params.id)]);
+  res.json(rows.map(albumInfo));
+}));
+
+async function readAlbum(id) {
+  const pool = await db();
+  const album = (await pool.query(`${ALBUM_SQL} WHERE a.id = $1`, [id])).rows[0];
+  if (!album) throw new HttpError(404, 'Album not found');
+  const { rows } = await pool.query(`
+    SELECT p.id, p.path FROM album_photos ap JOIN photos p ON p.id = ap.photo_id
+    WHERE ap.album_id = $1 ORDER BY ap.position, p.id`, [id]);
+  return { ...albumInfo(album), photos: rows.map(withName) };
+}
+
+app.get('/api/albums/:id', wrap(async (req, res) => res.json(await readAlbum(int(req.params.id)))));
+
+// Create (albumId null) or change an album. Body: { name, photos: [ids in order], cover }
+async function saveAlbum(clientId, albumId, body) {
+  const name = String(body?.name ?? '').replace(/\s+/g, ' ').trim();
+  if (!name) throw new HttpError(400, 'Give the album a name');
+  if (name.length > 80) throw new HttpError(400, 'The album name is too long (80 letters at most)');
+  try {
+    return await transaction(async (conn) => {
+      await needClient(conn, clientId);
+      const ids = await clientPhotoIds(conn, clientId, body.photos);
+      const cover = ids.includes(body.cover) ? body.cover : null;
+      const { rows } = albumId === null
+        ? await conn.query('INSERT INTO albums (client_id, name, cover_photo_id) VALUES ($1, $2, $3) RETURNING id', [clientId, name, cover])
+        : await conn.query('UPDATE albums SET name = $2, cover_photo_id = $3, updated_at = now() WHERE id = $1 RETURNING id', [albumId, name, cover]);
+      await conn.query('DELETE FROM album_photos WHERE album_id = $1', [rows[0].id]);
+      await conn.query(`INSERT INTO album_photos (album_id, photo_id, position)
+        SELECT $1, t.id, t.n FROM unnest($2::int[]) WITH ORDINALITY AS t(id, n)`, [rows[0].id, ids]);
+      return rows[0].id;
+    });
+  } catch (e) {
+    if (e.code === '23505') throw new HttpError(409, `This client already has an album called "${name}"`);
+    throw e;
+  }
+}
+
+app.post('/api/clients/:id/albums', wrap(async (req, res) => {
+  res.json(await readAlbum(await saveAlbum(int(req.params.id), null, req.body)));
+}));
+
+app.put('/api/albums/:id', wrap(async (req, res) => {
+  const album = await readAlbum(int(req.params.id));
+  res.json(await readAlbum(await saveAlbum(album.client_id, album.id, req.body)));
+}));
+
+// only the album in the app: an exported folder and the photos stay
+app.delete('/api/albums/:id', wrap(async (req, res) => {
+  if (job.running && job.kind === 'album') throw new HttpError(409, `Wait for "${job.title}" to finish first`);
+  const { rowCount } = await (await db()).query('DELETE FROM albums WHERE id = $1', [int(req.params.id)]);
+  if (!rowCount) throw new HttpError(404, 'Album not found');
+  res.json({ ok: true });
+}));
+
+app.post('/api/albums/:id/export', wrap(async (req, res) => {
+  const album = await readAlbum(int(req.params.id));
+  const client = await needClient(await db(), album.client_id);
+  startJob(
+    { kind: 'album', title: `Exporting album ${album.name}`, clientId: client.id, clientName: client.name },
+    [{ id: 'album', label: 'Copying photos and making the PDF', args: ['export_album.py', '--album', String(album.id)] }],
+  );
+  res.json(jobStatus());
+}));
+
+app.post('/api/albums/:id/reveal', wrap(async (req, res) => {
+  const { folder } = await readAlbum(int(req.params.id));
+  if (!folder || !path.resolve(folder).startsWith(ALBUMS_DIR + path.sep)) throw new HttpError(404, 'Not exported yet');
+  reveal(folder);
+  res.json({ ok: true });
+}));
+
 // ---------- jobs: import, export, single pipeline steps ----------
 
 const STEPS = [
@@ -833,11 +1158,13 @@ const STEPS = [
   { id: 'classify', script: 'classify_events.py', title: 'Labelling events', detail: 'CLIP looks at the photos and labels each event: wedding, trip (beach, mountains, city), birthday, family, pets, old photos and more. Photos without a date are grouped by what they show.' },
   { id: 'faces', script: 'scan_faces.py', title: 'Finding faces', detail: 'Find clear faces in the 1600 px work copy of each photo, never the original (MTCNN, 95% sure or more) and store a fingerprint (FaceNet).' },
   { id: 'cluster', script: 'cluster_faces.py', title: 'Grouping people', detail: 'Faces with similar fingerprints become the same person; two faces in one photo never do.' },
+  { id: 'quality', script: 'quality_check.py', title: 'Checking blur and eyes', detail: 'Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".' },
+  { id: 'similar', script: 'group_similar.py', title: 'Picking the best photos', detail: 'Group burst shots (alike and at most 5 seconds apart) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.' },
   { id: 'organize', script: 'organize_photos.py', title: 'Building sorted folders', detail: 'Hard-link every photo into sorted/<client>/<event>/ and sorted/<client>/people/<person>/.' },
 ];
-const IMPORT_STEPS = ['scan', 'analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'organize'];
+const IMPORT_STEPS = ['scan', 'analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'quality', 'similar', 'organize'];
 // "Run all" in Settings for every client: everything except scan (needs a folder) and moving duplicates
-const RUN_ALL_STEPS = ['analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'organize'];
+const RUN_ALL_STEPS = ['analyze', 'duplicates', 'events', 'classify', 'faces', 'cluster', 'quality', 'similar', 'organize'];
 
 // ---------- the running job (import, export or single steps) ----------
 // One job at a time. Its state lives here; an IMPORT is also written to the import_jobs table
@@ -966,6 +1293,11 @@ function readLine(line) {
     job.result.folders.push({ name: m[1].replace(/\//g, '\\'), files: Number(m[2]) });
     emitStatus(true);
     return true;
+  }
+  m = line.match(/^ALBUM\t(\d+)\t(\d+)\t(.+)$/);
+  if (m) {
+    job.result = { album: Number(m[1]), files: Number(m[2]), folder: m[3] };
+    return emitStatus(true);
   }
   m = line.match(/^REEL\t(.+)$/);
   if (m) {
