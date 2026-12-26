@@ -2,6 +2,32 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.1.2] - 2026-12-26
+
+### Changed
+
+- **Folders are named by what is in each photo**, not one label per time-based event. Each photo gets a main type
+  first, then a sub-folder: `marriage/gaye holud`, `marriage/wedding`, `marriage/tattwa`, `travel/river`,
+  `travel/road side`, ... or a one-level folder such as `birthday`, `stage show`, `family`. Photos the model is not
+  sure about go into **unsorted**. Marriage is only used with clear evidence (`ai/classify_events.py`).
+- Folder names, the prompts that describe them, the model and every confidence limit are in one editable file,
+  **`ai/folder_rules.json`**.
+- Photos taken close together help each other, but never pull in a photo that looks different. Guests, food and
+  portraits at a birthday or wedding join that event's folder.
+- The CLIP model is now **ViT-L-14** (1.7 GB, offline, about 1 photo per second on a CPU the first time). Its picture
+  vectors are stored, so sorting again after editing the rules takes seconds. ViT-B-32 can be chosen in the rules
+  file.
+- Two-level folders in the database (`events.label` = `main/sub`), the web app (grouped under their main folder)
+  and the sorted folder export (`sorted/<client>/marriage/wedding/`).
+- Photos moved by hand and folders renamed by hand are kept when sorting again (`photos.folder_manual`,
+  `events.label_manual`). The photo viewer shows what the app chose and how sure it was.
+- The same folder on different days gets one folder per day only for days with 10 or more of its photos.
+
+### Added
+
+- **Select all best photos**: on the Similar tab (then add them to the Best Photos group or move them to a folder),
+  and in the Albums tab's **Add photos** picker.
+
 ## [1.1.1] - 2026-12-26
 
 Built on 1.0.0. The automatic photo editing of 1.0.1 (branch `release/v1.0.1`) is not in this version.

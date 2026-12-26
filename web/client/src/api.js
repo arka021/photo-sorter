@@ -46,11 +46,19 @@ export const fmtDate = (s) => (s
 export const fmtDay = (s) => (s ? toDate(s).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '');
 
 // event labels from classify_events.py, shown as coloured chips
-export const labelText = (label) => (label ? label[0].toUpperCase() + label.slice(1) : 'Unlabelled');
-const LABEL_TONES = { mehendi: 'green', wedding: 'amber', biday: 'pink', haldi: 'yellow', portrait: 'blue', group: 'purple', other: 'grey' };
+// folder labels are paths of one or two levels: "marriage/wedding 14 dec" -> "Marriage › Wedding 14 dec"
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+export const labelText = (label) => (label ? label.split('/').map(cap).join(' › ') : 'Unlabelled');
+// the main folder of a two-level label ("marriage/wedding" -> "marriage"), null for one level
+export const folderMain = (label) => (label && label.includes('/') ? label.split('/')[0] : null);
+const LABEL_TONES = {
+  marriage: 'pink', travel: 'teal', birthday: 'amber', 'stage show': 'purple', festival: 'yellow',
+  portrait: 'blue', family: 'green', kids: 'green', food: 'yellow', unsorted: 'grey', other: 'grey',
+};
 export const labelTone = (label) => {
   if (!label) return 'grey';
-  const base = label.replace(/ \d{1,2} [a-z]{3}( \d+)?$/, ''); // "biday 14 dec" has the colour of "biday"
+  // "marriage/wedding 14 dec" has the colour of "marriage", "biday 14 dec" of "biday"
+  const base = label.split('/')[0].replace(/ \d{1,2} [a-z]{3}( \d+)?$/, '');
   if (LABEL_TONES[base]) return LABEL_TONES[base];
   const tones = ['green', 'amber', 'pink', 'blue', 'purple', 'teal'];
   return tones[[...label].reduce((a, c) => a + c.charCodeAt(0), 0) % tones.length];

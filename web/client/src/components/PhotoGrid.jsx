@@ -53,15 +53,16 @@ export function PhotoGrid({ photos, onChanged }) {
 
 // ---------- move the selected photos to another folder ----------
 
-function MoveBar({ ids, allIds, setPicked, onCancel, onMoved }) {
+export function MoveBar({ ids, allIds, setPicked, onCancel, onMoved, children }) {
   const [labels, setLabels] = useState(null);
+  const [names, setNames] = useState([]);
   const [busy, setBusy] = useState(false);
   const first = ids[0] ?? allIds[0];
 
   // folders of this client: the same list the viewer shows
   useEffect(() => {
     if (!first || labels) return;
-    api(`/api/photos/${first}`).then((d) => setLabels(d.labels)).catch(() => setLabels(['other']));
+    api(`/api/photos/${first}`).then((d) => { setLabels(d.labels); setNames(d.folderNames || []); }).catch(() => setLabels(['unsorted']));
   }, [first, labels]);
 
   const moveTo = async (label) => {
@@ -84,19 +85,21 @@ function MoveBar({ ids, allIds, setPicked, onCancel, onMoved }) {
         <button className="btn ghost" onClick={() => setPicked(new Set(ids.length === allIds.length ? [] : allIds))}>
           {ids.length === allIds.length ? 'Select none' : 'Select all'}
         </button>
+        {children}
         <span className="grow" />
         <button className="btn ghost" onClick={onCancel}>Cancel</button>
       </div>
       <div className="move-bar-row">
         <span className="muted small">Move to:</span>
-        <FolderChoices labels={labels || []} disabled={!ids.length || busy} onPick={moveTo} />
+        <FolderChoices labels={labels || []} names={names} disabled={!ids.length || busy} onPick={moveTo} />
       </div>
     </div>
   );
 }
 
-// existing folders as chips, plus "New folder" that asks for a name
-export function FolderChoices({ labels, current, disabled, onPick }) {
+// existing folders as chips, plus "New folder" that asks for a name ("folder" or "main/sub");
+// names: every folder folder_rules.json knows, offered while typing
+export function FolderChoices({ labels, names = [], current, disabled, onPick }) {
   const [naming, setNaming] = useState(false);
   const [name, setName] = useState('');
   const submit = (e) => {
@@ -114,8 +117,9 @@ export function FolderChoices({ labels, current, disabled, onPick }) {
       ))}
       {naming ? (
         <form className="new-folder" onSubmit={submit}>
-          <input autoFocus type="text" value={name} placeholder="Folder name" onChange={(e) => setName(e.target.value)}
+          <input autoFocus type="text" value={name} placeholder="e.g. travel/river" list="folder-names" onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), setNaming(false))} />
+          <datalist id="folder-names">{names.filter((n) => !labels.includes(n)).map((n) => <option key={n} value={n} />)}</datalist>
           <button className="chip on" disabled={disabled || !name.trim()}>Move</button>
         </form>
       ) : (
@@ -192,7 +196,7 @@ export function Lightbox({ photos, index, onIndex, onClose, onChanged }) {
     setSaving(true);
     try {
       const r = await api(`/api/photos/${item.id}`, { method: 'PATCH', body: { label } });
-      setDetail((d) => ({ ...d, event_label: r.label, event_id: r.event_id }));
+      setDetail((d) => ({ ...d, event_label: r.label, event_id: r.event_id, folder_manual: true }));
       onChanged?.();
     } catch (e) {
       alert(e.message);
@@ -244,7 +248,11 @@ export function Lightbox({ photos, index, onIndex, onClose, onChanged }) {
 
           <div className="viewer-label">Folder <span className="small">· click another one to move this photo there</span></div>
           <FolderChoices labels={detail.labels.includes(detail.event_label) || !detail.event_label ? detail.labels : [...detail.labels, detail.event_label]}
-            current={detail.event_label} disabled={saving} onPick={setLabel} />
+            names={detail.folderNames} current={detail.event_label} disabled={saving} onPick={setLabel} />
+          <div className="muted small folder-why">
+            {detail.folder_manual ? 'You put this photo here: sorting again leaves it here.'
+              : detail.folder_auto ? `Sorted by what is in it: ${labelText(detail.folder_auto)}${detail.folder_confidence != null ? ` (${Math.round(detail.folder_confidence * 100)}% sure)` : ''}` : null}
+          </div>
 
           <div className="viewer-foot">
             <div className="muted small">{index + 1} of {photos.length}</div>

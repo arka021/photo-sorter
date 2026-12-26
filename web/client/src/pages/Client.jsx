@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, deleteClient, fmtBytes, fmtDay, fmtNum, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
+import { api, deleteClient, fmtBytes, fmtDay, fmtNum, folderMain, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
 import PeopleGrid from '../components/PeopleGrid.jsx';
@@ -120,7 +120,7 @@ export default function ClientPage() {
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
             {tab === 'similar' && (
               <Loader state={similar.state}>
-                {(data) => <SimilarTab key={id} data={data} onChanged={similar.reload} />}
+                {(data) => <SimilarTab key={id} clientId={id} data={data} onChanged={similar.reload} />}
               </Loader>
             )}
             {tab === 'albums' && (
@@ -153,17 +153,32 @@ function EventsTab({ client, onChanged }) {
     ...(client.noEvent.photos ? [{ id: 'none', label: null, noDate: true, photos: client.noEvent.photos, samples: client.noEvent.samples, to: `/client/${client.id}/undated` }] : []),
   ];
   const sameLabel = (label) => client.events.filter((e) => e.label === label).length > 1;
+  // two-level folders together under their main folder (marriage › wedding, marriage › biday, ...)
+  const groups = [];
+  const at = {};
+  for (const r of rows) {
+    const main = r.noDate ? '' : folderMain(r.label) || '';
+    if (!(main in at)) { at[main] = groups.length; groups.push({ main, rows: [] }); }
+    groups[at[main]].rows.push(r);
+  }
 
   if (!rows.length) return <div className="empty">No photos yet.</div>;
   return (
     <div className="events">
-      {rows.map((e) => {
+      {groups.map((g) => [
+        g.main && (
+          <h3 key={`main-${g.main}`} className="folder-main">
+            <span className={`chip tone-${labelTone(g.main)}`}>{labelText(g.main)}</span>
+            <span className="muted">{plural(g.rows.reduce((n, r) => n + r.photos, 0), 'photo')} in {plural(g.rows.length, 'folder')}</span>
+          </h3>
+        ),
+        ...g.rows.map((e) => {
         const photos = e.samples.map((pid) => ({ id: pid }));
         const more = e.photos - e.samples.length;
         return (
-          <section key={e.id} className="event-row">
+          <section key={e.id} className={`event-row ${g.main ? 'in-main' : ''}`}>
             <div className="event-head">
-              <span className={`chip tone-${e.noDate ? 'grey' : labelTone(e.label)}`}>{e.noDate ? 'No date' : labelText(e.label)}</span>
+              <span className={`chip tone-${e.noDate ? 'grey' : labelTone(e.label)}`}>{e.noDate ? 'No date' : labelText(g.main ? e.label.slice(g.main.length + 1) : e.label)}</span>
               <span className="muted">{plural(e.photos, 'photo')}{!e.noDate && e.started_at && (sameLabel(e.label) || !e.label) ? ` · ${fmtDay(e.started_at)}` : ''}</span>
               <Link className="open-link" to={e.to}>Open <Icon name="chevron" size={14} /></Link>
             </div>
@@ -173,7 +188,8 @@ function EventsTab({ client, onChanged }) {
             </div>
           </section>
         );
-      })}
+      }),
+      ])}
       {open && (
         <Lightbox photos={open.photos} index={open.index} onIndex={(index) => setOpen((o) => ({ ...o, index }))}
           onClose={() => setOpen(null)} onChanged={onChanged} />

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS clients (
 CREATE TABLE IF NOT EXISTS events (
     id          SERIAL PRIMARY KEY,
     client_id   INT REFERENCES clients(id) ON DELETE SET NULL,
-    label       TEXT,                       -- e.g. 'mehendi', 'biday'
+    label       TEXT,                       -- folder path, e.g. 'marriage/wedding', 'birthday'
     started_at  TIMESTAMP,
     ended_at    TIMESTAMP
 );
@@ -202,3 +202,14 @@ CREATE TABLE IF NOT EXISTS album_photos (
 );
 CREATE INDEX IF NOT EXISTS idx_album_photos_photo ON album_photos(photo_id);
 ALTER TABLE albums ADD COLUMN IF NOT EXISTS export_path TEXT;  -- folder of the last export
+
+-- ---------- folders by what is in the photo (classify_events.py, folder_rules.json) ----------
+-- events.label is the folder path: "marriage/wedding" (main/sub) or "birthday" (one level),
+-- "marriage/wedding 14 dec" when the same folder is on more than one day
+ALTER TABLE events ADD COLUMN IF NOT EXISTS auto_key TEXT;                              -- "<path>|<day>" it was built for
+ALTER TABLE events ADD COLUMN IF NOT EXISTS label_manual BOOLEAN NOT NULL DEFAULT false; -- renamed by hand: keeps its name
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_manual BOOLEAN NOT NULL DEFAULT false; -- moved by hand: never re-sorted
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_auto TEXT;            -- the folder the model chose ("unsorted" if unsure)
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_confidence REAL;      -- how sure, 0..1 (main folder)
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS clip_embedding REAL[];       -- CLIP picture vector, re-sorting is instant
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS clip_model TEXT;             -- which model made it

@@ -5,6 +5,7 @@ import Loader from '../components/Loader.jsx';
 import Modal from '../components/Modal.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
+import { bestPhotos } from './Similar.jsx';
 
 // The Best Photos group of a client, and the albums made from it.
 // Everything is saved in the database; the original files are only copied by the export.
@@ -162,6 +163,20 @@ function PhotoPicker({ clientId, have, busy, onAdd, onClose }) {
     return next;
   });
   const left = photos.filter((p) => !have.includes(p.id));
+  const [finding, setFinding] = useState(false);
+  // tick the best photo of every similar group and every photo with nothing similar
+  const selectBest = async () => {
+    setFinding(true);
+    try {
+      const best = bestPhotos(await api(`/api/similar?client=${clientId}`)).filter((p) => !have.includes(p.id));
+      if (!best.length) alert('All best photos are already in the list.');
+      setPicked((old) => new Map([...old, ...best.map((p) => [p.id, p])]));
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setFinding(false);
+    }
+  };
 
   return (
     <Modal width={860} onClose={onClose}>
@@ -181,6 +196,9 @@ function PhotoPicker({ clientId, have, busy, onAdd, onClose }) {
         )}
       </div>
       <div className="modal-actions">
+        <button className="btn" disabled={finding} onClick={selectBest}><Icon name="check" size={16} /> Select all best photos</button>
+        {picked.size > 0 && <button className="btn ghost" onClick={() => setPicked(new Map())}>Clear</button>}
+        <span className="grow" />
         <button className="btn" onClick={onClose}>Cancel</button>
         <button className="btn primary" disabled={!picked.size || busy} onClick={() => onAdd([...picked.values()])}>
           Add{picked.size ? ` ${plural(picked.size, 'photo')}` : ''}

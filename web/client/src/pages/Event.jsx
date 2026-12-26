@@ -7,7 +7,6 @@ import { PagedPhotos } from '../components/PhotoGrid.jsx';
 
 import { blurParam, useThresholds } from './Review.jsx';
 
-const SUGGESTED = ['wedding', 'mehendi', 'haldi', 'biday', 'birthday', 'party', 'festival', 'beach', 'mountains', 'nature', 'city', 'monument', 'family', 'kids', 'pets', 'portrait', 'group', 'food', 'old photos', 'other'];
 
 export default function EventPage() {
   const { id } = useParams();
@@ -15,6 +14,7 @@ export default function EventPage() {
   const blur = blurParam(limits); // blurry photos are only in the client's Blurry tab
   const event = useApi(`/api/events/${id}?blur=${blur}`);
   const [draft, setDraft] = useState(null);
+  const names = useApi('/api/folder-names'); // every folder in ai/folder_rules.json
 
   const save = async (label) => {
     setDraft(null);
@@ -52,9 +52,9 @@ export default function EventPage() {
           {draft !== null && (
             <form className="label-editor" onSubmit={(ev) => { ev.preventDefault(); save(draft); }}>
               <div className="chips">
-                {SUGGESTED.map((l) => <button type="button" key={l} className={`chip ${l === e.label ? 'on' : ''}`} onClick={() => save(l)}>{labelText(l)}</button>)}
+                {(names.data || []).map((l) => <button type="button" key={l} className={`chip ${l === e.label ? 'on' : ''}`} onClick={() => save(l)}>{labelText(l)}</button>)}
               </div>
-              <input autoFocus type="text" value={draft} placeholder="Or type a label" onChange={(ev) => setDraft(ev.target.value)} />
+              <input autoFocus type="text" value={draft} placeholder="Or type a name: folder, or main/sub" onChange={(ev) => setDraft(ev.target.value)} />
               <button className="btn primary">Save</button>
               <button type="button" className="btn ghost" onClick={() => setDraft(null)}>Cancel</button>
             </form>

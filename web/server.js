@@ -83,6 +83,32 @@ const int = (v) => (v === undefined || v === '' || v === null ? null : Number.pa
 // same rule as safe_name() in ai/organize_photos.py, to find the client's sorted folder
 const safeName = (text) => String(text).replace(/[<>:"/\\|?*]/g, '_').trim() || 'unknown';
 const sortedDirOf = (name) => path.join(SORTED_DIR, safeName(name));
+// a folder label is a path of one or two levels: "marriage/wedding" -> <client>/marriage/wedding
+const folderParts = (label) => String(label || 'unlabeled').split('/').map((p) => p.trim()).filter(Boolean).map(safeName);
+const folderDir = (clientDir, label) => path.join(clientDir, ...(folderParts(label).length ? folderParts(label) : ['unlabeled']));
+
+// every folder name ai/folder_rules.json can give ("marriage/wedding", "birthday", ..., "unsorted"),
+// read again when the file changes, so the folder lists match what classify_events.py makes
+let folderRules = { mtime: 0, names: [] };
+function ruleFolderNames() {
+  const file = path.join(ROOT, 'ai', 'folder_rules.json');
+  try {
+    const mtime = fs.statSync(file).mtimeMs;
+    if (mtime !== folderRules.mtime) {
+      const rules = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const names = [];
+      for (const [main, spec] of Object.entries(rules.categories || {})) {
+        if (main.startsWith('_')) continue;
+        const subs = Object.keys(spec.subs || {}).filter((k) => !k.startsWith('_'));
+        if (subs.length) names.push(...subs.map((s) => `${main}/${s}`), `${main}/${rules.others || 'others'}`);
+        else names.push(main);
+      }
+      names.push(rules.unsorted || 'unsorted');
+      folderRules = { mtime, names };
+    }
+  } catch { /* no rules file: just the client's own folders */ }
+  return folderRules.names;
+}
 const insideSorted = (dir) => path.dirname(dir) === SORTED_DIR;
 
 // open a file or folder in Explorer (Finder / file manager elsewhere). Local app only.
@@ -262,11 +288,12 @@ app.get('/api/events/:id', wrap(async (req, res) => {
   res.json(rows[0]);
 }));
 
-// rename a folder. No two folders of a client may share a name (same rule as unique_labels()
-// in ai/classify_events.py): different days get different names, e.g. "biday 14 dec".
+// rename a folder. No two folders of a client may share a name (same rule as rebuild_folders()
+// in ai/classify_events.py): different days get different names, e.g. "marriage/wedding 14 dec".
+// A name typed here is kept when the folders are sorted again (events.label_manual).
 app.patch('/api/events/:id', wrap(async (req, res) => {
   const id = int(req.params.id);
-  const label = String(req.body?.label ?? '').trim().toLowerCase() || null;
+  const label = String(req.body?.label ?? '').trim() ? cleanLabel(req.body.label) : null;
   const pool = await db();
   const event = (await pool.query('SELECT client_id, started_at FROM events WHERE id = $1', [id])).rows[0];
   if (!event) throw new HttpError(404, 'Event not found');
@@ -282,9 +309,12 @@ app.patch('/api/events/:id', wrap(async (req, res) => {
       throw new HttpError(409, `Another folder is already named "${label}". Give this one a different name.${hint}`);
     }
   }
-  await pool.query('UPDATE events SET label = $1 WHERE id = $2', [label, id]);
+  await pool.query('UPDATE events SET label = $1, label_manual = $2 WHERE id = $3', [label, !!label, id]);
   res.json({ ok: true, label });
 }));
+
+// every folder name ai/folder_rules.json can give, for the rename list
+app.get('/api/folder-names', (_req, res) => res.json(ruleFolderNames()));
 
 // ---------- photos ----------
 
@@ -321,6 +351,7 @@ app.get('/api/photos/:id', wrap(async (req, res) => {
     SELECT p.id, p.path, p.file_size, p.width, p.height, p.taken_at, p.camera_make, p.camera_model,
            p.preview_path IS NOT NULL AS has_preview,
            p.client_id, c.name AS client_name, p.event_id, e.label AS event_label,
+           p.folder_auto, p.folder_confidence, p.folder_manual,
            d.group_id AS duplicate_group,
            (SELECT array_agg(pc.path ORDER BY pc.path) FROM photo_companions pc WHERE pc.photo_id = p.id) AS companions
     FROM photos p
@@ -333,17 +364,21 @@ app.get('/api/photos/:id', wrap(async (req, res) => {
     SELECT f.id, f.bbox, f.person_cluster, pe.name
     FROM faces f LEFT JOIN people pe ON pe.cluster = f.person_cluster
     WHERE f.photo_id = $1 ORDER BY f.id`, [id])).rows;
-  // labels this photo can be moved to: the client's event labels, plus "other"
+  // folders this photo can be moved to: the client's folders, plus "unsorted";
+  // folderNames: every folder folder_rules.json knows, offered when typing a new one
   const labels = (await pool.query(`
     SELECT label FROM events WHERE client_id = $1 AND label IS NOT NULL
-    GROUP BY label ORDER BY min(started_at)`, [photo.client_id])).rows.map((r) => r.label);
-  if (!labels.includes('other')) labels.unshift('other');
-  res.json({ ...photo, name: path.basename(photo.path), faces, labels });
+    GROUP BY label ORDER BY label`, [photo.client_id])).rows.map((r) => r.label);
+  const names = ruleFolderNames();
+  const unsorted = names[names.length - 1] || 'unsorted';
+  if (!labels.includes(unsorted)) labels.push(unsorted);
+  res.json({ ...photo, name: path.basename(photo.path), faces, labels, folderNames: names });
 }));
 
 // Move a photo to another folder (event label) of its client: into the client's event with
 // that label (the one closest in time), or a new event with that label. If the sorted folder
 // was already built, its link there moves too, so sorted/<client>/ matches straight away.
+// The photo is marked as moved by hand: sorting again never takes it out (photos.folder_manual).
 async function movePhoto(pool, id, label) {
   const photo = (await pool.query(`
     SELECT p.id, p.path, p.client_id, p.event_id, p.taken_at, c.name AS client_name, e.label AS old_label
@@ -362,33 +397,42 @@ async function movePhoto(pool, id, label) {
       [photo.client_id, label, photo.taken_at],
     )).rows[0].id;
   }
-  await pool.query('UPDATE photos SET event_id = $1 WHERE id = $2', [eventId, id]);
+  await pool.query('UPDATE photos SET event_id = $1, folder_manual = true WHERE id = $2', [eventId, id]);
   if (photo.event_id && photo.event_id !== eventId) {
     await pool.query('DELETE FROM events e WHERE e.id = $1 AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.event_id = e.id)', [photo.event_id]);
   }
 
-  // same names as organize_photos.py: sorted/<client>/<label>/<photo id>_<file name>
+  // same names as organize_photos.py: sorted/<client>/<main>/<sub>/<photo id>_<file name>
   const clientDir = photo.client_name ? sortedDirOf(photo.client_name) : null;
   if (clientDir && insideSorted(clientDir) && fs.existsSync(clientDir)) {
     const file = `${photo.id}_${path.basename(photo.path.replace(/\\/g, '/'))}`;
-    const from = path.join(clientDir, safeName(photo.old_label || 'unlabeled'));
-    const to = path.join(clientDir, safeName(label));
+    const from = folderDir(clientDir, photo.old_label);
+    const to = folderDir(clientDir, label);
     if (from !== to && fs.existsSync(path.join(from, file))) {
       fs.mkdirSync(to, { recursive: true });
       if (!fs.existsSync(path.join(to, file))) fs.renameSync(path.join(from, file), path.join(to, file));
       else fs.rmSync(path.join(from, file), { force: true });
-      if (!fs.readdirSync(from).length) fs.rmdirSync(from);
+      // remove folders left empty: the sub-folder, then its main folder (never the client folder)
+      for (let dir = from; dir !== clientDir && dir.startsWith(clientDir + path.sep); dir = path.dirname(dir)) {
+        if (fs.readdirSync(dir).length) break;
+        fs.rmdirSync(dir);
+      }
     }
   }
   return eventId;
 }
 
-const cleanLabel = (v) => {
-  const label = String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-  if (!label) throw new HttpError(400, 'Folder name is required');
-  if (label === 'people' || label.length > 60) throw new HttpError(400, 'Choose another folder name');
+// a folder name: "wedding", or main/sub "marriage/wedding" (two levels at most)
+function cleanLabel(v) {
+  const parts = String(v ?? '').toLowerCase().split('/').map((p) => p.trim().replace(/\s+/g, ' '));
+  if (!parts.join('')) throw new HttpError(400, 'Folder name is required');
+  if (parts.length > 2 || parts.some((p) => !p)) throw new HttpError(400, 'Use "folder" or "main folder/sub-folder"');
+  const label = parts.join('/');
+  if (parts[0] === 'people' || parts[0].startsWith('review - ') || label.length > 60) {
+    throw new HttpError(400, 'Choose another folder name');
+  }
   return label;
-};
+}
 
 app.patch('/api/photos/:id', wrap(async (req, res) => {
   const label = cleanLabel(req.body?.label);
@@ -447,10 +491,10 @@ app.post('/api/photos/:id/reveal', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// where organize_photos.py put a photo: sorted/<client>/<label>/<id>_<name>, or null if not built
+// where organize_photos.py put a photo: sorted/<client>/<folder path>/<id>_<name>, or null if not built
 function sortedPlace(photo) {
   if (!photo.client_name) return null;
-  const dir = path.join(sortedDirOf(photo.client_name), safeName(photo.label || photo.event_label || 'unlabeled'));
+  const dir = folderDir(sortedDirOf(photo.client_name), photo.label || photo.event_label);
   if (!fs.existsSync(dir)) return null;
   return { dir, file: path.join(dir, `${photo.id}_${path.basename(photo.path.replace(/\\/g, '/'))}`) };
 }
@@ -1155,7 +1199,7 @@ const STEPS = [
   { id: 'duplicates', script: 'find_duplicates.py', title: 'Finding duplicates', detail: 'Inside each client: group exact copies (same SHA-256) and look-alikes (pHash distance 8 or less, multi-index hashing).' },
   { id: 'remove', script: 'remove_duplicates.py', title: 'Move all duplicates to backup', detail: 'Keep the largest file in each group, move the rest to duplicates_backup. Dry run unless Apply is ticked.', canApply: true },
   { id: 'events', script: 'group_events.py', title: 'Grouping into events', detail: 'Split each client\'s photos into events wherever there is a gap of more than 3 hours.' },
-  { id: 'classify', script: 'classify_events.py', title: 'Labelling events', detail: 'CLIP looks at the photos and labels each event: wedding, trip (beach, mountains, city), birthday, family, pets, old photos and more. Photos without a date are grouped by what they show.' },
+  { id: 'classify', script: 'classify_events.py', title: 'Sorting into folders', detail: 'CLIP looks at every photo and puts it into a folder by what is in it: first the main type (marriage, travel, birthday, stage show, family, ...), then the sub-folder (marriage/gaye holud, marriage/wedding, travel/river, ...). Photos it is not sure about go into "unsorted". Folders and limits are in ai/folder_rules.json. Photos you moved by hand stay where you put them.' },
   { id: 'faces', script: 'scan_faces.py', title: 'Finding faces', detail: 'Find clear faces in the 1600 px work copy of each photo, never the original (MTCNN, 95% sure or more) and store a fingerprint (FaceNet).' },
   { id: 'cluster', script: 'cluster_faces.py', title: 'Grouping people', detail: 'Faces with similar fingerprints become the same person; two faces in one photo never do.' },
   { id: 'quality', script: 'quality_check.py', title: 'Checking blur and eyes', detail: 'Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".' },

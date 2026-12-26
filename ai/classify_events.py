@@ -1,26 +1,43 @@
 """
-Phase 3 (part 2): look at the photos and give each event a label, for any kind of
-photo collection: a wedding, a trip, a birthday, old family memories, pets, ...
+Phase 3 (part 2): put every photo into a folder named after what is in it.
 
-CLIP compares the previews with a text description of every category below.
-  - Dated photos: grouped into events by time (group_events.py). Each photo of the
-    event (up to SAMPLES_PER_EVENT, spread over the event) votes, and the category
-    with the highest average score becomes the event's label.
-  - Photos without a date (scans of old prints, photos from chats, screenshots):
-    each one is labelled on its own, and photos with the same label are put
-    together in one undated event, so they still get a folder of their own.
+Each photo is looked at on its own (CLIP, offline on the CPU) and gets a folder in two steps:
+  1. the main type: marriage, travel, birthday, stage show, family, food, ...
+  2. for main types with sub-folders, the sub-folder: marriage/gaye holud, marriage/wedding,
+     travel/river, travel/road side, ...
+If the model is not sure of the main type, the photo goes to "unsorted" (never a guess).
+If it is sure of the main type but not of the sub-folder, it goes to "<main>/others".
 
-A label that only one photo got has no folder of its own: that photo goes into "other"
-(MIN_PHOTOS_PER_FOLDER). Photos can be moved to another folder by hand in the web app.
+Photos taken close together help each other (a photo between twenty wedding photos that looks
+a bit like a wedding photo joins them), but a photo that clearly shows something else keeps its
+own folder: see "neighbours" in folder_rules.json.
 
-To add or change categories, edit CATEGORIES: the key becomes the folder name,
-the value is what the photo should look like.
+All folder names, the prompts that describe them, the model and every confidence limit are in
+folder_rules.json, in one place, so they can be edited without touching this code.
+
+Folders in the database: events.label holds the folder path, "marriage/wedding" (two levels)
+or "birthday" (one level); the same main/sub folder on different days becomes two folders,
+"marriage/wedding 14 dec" and "marriage/wedding 15 dec".
+
+Kept as they are:
+  - photos moved to another folder by hand in the web app (photos.folder_manual)
+  - folder names typed by hand (events.label_manual): the folder keeps its name when it is rebuilt
+
+The CLIP picture vector of every photo is stored (photos.clip_embedding), so running this again
+after changing folder_rules.json takes seconds; a new model in folder_rules.json looks again.
 
 Usage (from the ai folder, venv active):
     python classify_events.py               # every client
     python classify_events.py --client 3    # one client
 """
 
+import bisect
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import numpy as np
 import open_clip
 import psycopg2
 import torch
@@ -28,247 +45,438 @@ from PIL import Image
 
 from scan_exif import client_filter, load_config
 
-MODEL_NAME = "ViT-B-32"
-PRETRAINED = "laion2b_s34b_b79k"
-SAMPLES_PER_EVENT = 24
-BATCH = 32
-# a label with fewer photos than this (in the whole client) gets no folder of its own:
-# its photos go into "other"
-MIN_PHOTOS_PER_FOLDER = 2
-OTHER = "other"
-
-CATEGORIES = {
-    # weddings and ceremonies
-    "wedding": "a photo of a wedding ceremony with the bride and groom",
-    "mehendi": "a photo of a mehendi ceremony with henna on hands",
-    "haldi": "a photo of a haldi ceremony with turmeric paste and yellow clothes",
-    "biday": "a photo of a bride leaving her parents home, farewell ceremony",
-    "festival": "a photo of a religious festival, puja or temple celebration",
-    "birthday": "a photo of a birthday party with a cake and candles",
-    "party": "a photo of a party or celebration with people dancing",
-    "concert": "a photo of a concert or a stage performance",
-    "school": "a photo at a school, college or graduation ceremony",
-    # travel and outdoors
-    "beach": "a travel photo at a beach with the sea and sand",
-    "mountains": "a travel photo in the mountains, hills or snow",
-    "nature": "a landscape photo of nature, a forest, river, lake or fields",
-    "city": "a photo of city streets, buildings and traffic",
-    "monument": "a tourist photo at a famous monument, fort, palace or historic place",
-    # people and everyday life
-    "portrait": "a portrait photo of one person",
-    "group": "a photo of a group of people posing together",
-    "family": "a casual family photo at home",
-    "kids": "a photo of a baby or young children",
-    "pets": "a photo of a pet dog or cat",
-    "sports": "a photo of people playing a sport or game",
-    "food": "a photo of food or a meal on a table",
-    # memories and the rest
-    "old photos": "an old faded vintage photograph, a scanned print or a black and white photo",
-    "documents": "a photo of a document, receipt, screenshot or text",
-    "other": "a random everyday photo of an object or scene",
-}
+RULES_FILE = Path(__file__).resolve().parent / "folder_rules.json"
+GAP_HOURS = 3      # photos further apart than this are never neighbours (same as group_events.py)
+BATCH = 16
 
 
-def load_model():
-    model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED)
-    model.eval()
-    tokenizer = open_clip.get_tokenizer(MODEL_NAME)
-    return model, preprocess, tokenizer
+# ---------- rules ----------
+
+def load_rules(path=RULES_FILE):
+    """folder_rules.json, plus
+    rules["mains"] = [(main, prompts), ...]           step 1: which main folder
+    rules["subs"]  = {main: [(sub, prompts), ...]}    step 2: which sub-folder (mains that have them)"""
+    rules = json.loads(Path(path).read_text(encoding="utf-8"))
+    mains, subs = [], {}
+    for main, spec in rules["categories"].items():
+        if main.startswith("_"):
+            continue
+        if "/" in main:
+            raise SystemExit(f'folder_rules.json: "{main}": a folder name cannot contain /')
+        if not spec.get("prompts"):
+            raise SystemExit(f'folder_rules.json: "{main}" needs "prompts"')
+        mains.append((main, spec["prompts"]))
+        own = [(k, v) for k, v in spec.get("subs", {}).items() if not k.startswith("_")]
+        for sub, prompts in own:
+            if "/" in sub or not prompts:
+                raise SystemExit(f'folder_rules.json: "{main}/{sub}": needs prompts and no / in the name')
+        if own:
+            subs[main] = own
+    rules["mains"], rules["subs"] = mains, subs
+    return rules
 
 
-def encode_text(model, tokenizer, texts):
-    with torch.no_grad():
-        feats = model.encode_text(tokenizer(texts))
-        return feats / feats.norm(dim=-1, keepdim=True)
+def folder_names(rules):
+    """Every folder path the rules can give, e.g. for the web app's folder list."""
+    out = []
+    for main, _ in rules["mains"]:
+        if main in rules["subs"]:
+            out += [f"{main}/{s}" for s, _ in rules["subs"][main]] + [f"{main}/{rules['others']}"]
+        else:
+            out.append(main)
+    return out + [rules["unsorted"]]
+
+
+# ---------- model ----------
+
+def picture_of(work_path, preview_path):
+    """The 1600 px work copy, or the preview when the work copy is missing."""
+    for p in (work_path, preview_path):
+        if p and os.path.exists(p):
+            return p
+    return None
 
 
 def open_for_clip(path):
-    """A photo for CLIP: its 1600 px work copy (or the preview if there is none yet), decoded
-    straight at a small size with draft (CLIP looks at 224 px anyway), as RGB."""
+    """Decoded straight at a small size with draft (CLIP looks at 224 px anyway), as RGB."""
     img = Image.open(path)
     img.draft("RGB", (448, 448))
     return img.convert("RGB")
 
 
-# CLIP looks at the work copy (photos.work_path); photos made before work copies: the preview
-PICTURE = "coalesce(work_path, preview_path)"
+class FolderModel:
+    def __init__(self, rules):
+        m = rules["model"]
+        self.key = f'{m["name"]}/{m["pretrained"]}'
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
+        self.model, _, self.preprocess = open_clip.create_model_and_transforms(m["name"], pretrained=m["pretrained"])
+        self.model.eval()
+        tokenizer = open_clip.get_tokenizer(m["name"])
+        self.scale = float(self.model.logit_scale.detach().exp())
+
+        def describe(prompts):
+            with torch.no_grad():
+                f = self.model.encode_text(tokenizer(prompts))
+                f = f / f.norm(dim=-1, keepdim=True)
+                f = f.mean(dim=0)          # several prompts: their average describes the folder
+                return (f / f.norm()).numpy()
+
+        self.main_text = np.stack([describe(p) for _, p in rules["mains"]])
+        self.sub_text = {m: np.stack([describe(p) for _, p in subs]) for m, subs in rules["subs"].items()}
+
+    def embed(self, paths, on_batch=None):
+        """CLIP vector per photo (None if it cannot be opened)."""
+        out = [None] * len(paths)
+        for i in range(0, len(paths), BATCH):
+            images, idx = [], []
+            for j, p in enumerate(paths[i:i + BATCH], i):
+                try:
+                    images.append(self.preprocess(open_for_clip(p)))
+                    idx.append(j)
+                except Exception as e:  # noqa: BLE001 - a broken picture must not stop the run
+                    print(f"  could not open {p}: {e}")
+            if images:
+                with torch.no_grad():
+                    f = self.model.encode_image(torch.stack(images))
+                    f = (f / f.norm(dim=-1, keepdim=True)).numpy()
+                for j, v in zip(idx, f):
+                    out[j] = v
+            if on_batch:
+                on_batch(min(i + BATCH, len(paths)), len(paths))
+        return out
+
+    def _softmax(self, vecs, text):
+        logits = self.scale * np.asarray(vecs, dtype=np.float32) @ text.T
+        logits -= logits.max(axis=1, keepdims=True)
+        e = np.exp(logits)
+        return e / e.sum(axis=1, keepdims=True)
+
+    def probs(self, vecs):
+        """Per photo, one row: the probability of every main folder (step 1), then for each main
+        folder with sub-folders the probability of each of its sub-folders (step 2)."""
+        parts = [self._softmax(vecs, self.main_text)]
+        parts += [self._softmax(vecs, t) for t in self.sub_text.values()]
+        return np.hstack(parts)
 
 
-def category_scores(model, preprocess, paths, text_feats):
-    """Probability of every category for every photo: tensor [len(paths), categories].
-    Photos that cannot be opened are left out."""
-    out = []
-    for i in range(0, len(paths), BATCH):
-        images = []
-        for p in paths[i:i + BATCH]:
-            try:
-                images.append(preprocess(open_for_clip(p)))
-            except Exception as e:  # noqa: BLE001 - a broken preview must not stop the run
-                print(f"  could not open {p}: {e}")
-        if not images:
-            continue
-        with torch.no_grad():
-            feats = model.encode_image(torch.stack(images))
-            feats = feats / feats.norm(dim=-1, keepdim=True)
-            out.append((100.0 * feats @ text_feats.T).softmax(dim=-1))
-    return torch.cat(out) if out else None
+# ---------- deciding ----------
+
+class Decider:
+    def __init__(self, rules):
+        self.rules = rules
+        self.limits = rules["limits"]
+        self.mains = [m for m, _ in rules["mains"]]
+        # where each main folder's sub-folder probabilities are in a row of FolderModel.probs()
+        self.sub_cols, at = {}, len(self.mains)
+        for m, subs in rules["subs"].items():
+            self.sub_cols[m] = (at, [s for s, _ in subs])
+            at += len(subs)
+
+    def main_probs(self, p):
+        return p[:len(self.mains)]
+
+    def decide(self, p):
+        """(main or None, sub or None, main confidence). main None = unsorted."""
+        mp = self.main_probs(p)
+        order = np.argsort(-mp)
+        best, second = order[0], order[1]
+        main = self.mains[best]
+        need = self.rules["categories"][main].get("min_confidence", self.limits["min_confidence"])
+        conf = float(mp[best])
+        if conf < need or conf - float(mp[second]) < self.limits["min_margin"]:
+            return None, None, conf
+        if main not in self.sub_cols:
+            return main, None, conf
+        at, names = self.sub_cols[main]
+        sp = p[at:at + len(names)]
+        k = int(np.argmax(sp))
+        sub = names[k] if sp[k] >= self.limits["sub_min_confidence"] else self.rules["others"]
+        return main, sub, conf
+
+    def decide_all(self, probs, times):
+        """One decision per photo; photos close in time help each other (folder_rules.json
+        "neighbours"):
+        - a photo that is unsure (unsorted, or below keep_own_from) joins the folder its neighbours
+          point to, but only if its own scores give that main folder at least own_min and it is
+          one of its own two best: a photo that looks different is never pulled in
+        - a main folder with "needs_clear_evidence" (marriage) is not given to a photo when most
+          of its neighbours are clearly something else: it goes to unsorted instead
+        - an event folder with "absorbs" (birthday absorbs party, family, food, ...) takes in a
+          photo of one of those general kinds when most of its neighbours are that event"""
+        nb = self.rules.get("neighbours", {})
+        weight = float(nb.get("weight", 0))
+        own = [self.decide(p) for p in probs]
+        dated = sorted((t.timestamp(), i) for i, t in enumerate(times) if t is not None)
+        if weight <= 0 or len(dated) < 2:
+            return own
+        secs = [s for s, _ in dated]
+        order = [i for _, i in dated]
+        window = min(float(nb.get("minutes", 20)) * 60, GAP_HOURS * 3600)
+        keep_from = float(nb.get("keep_own_from", 0.75))
+        own_min = float(nb.get("own_min", 0.25))
+        majority = float(nb.get("majority", 0.6))
+        least = int(nb.get("least_neighbours", 4))
+        votes = np.zeros((len(probs), len(self.mains)))  # each photo's own main folder, one-hot
+        for i, (m, _, _) in enumerate(own):
+            if m is not None:
+                votes[i, self.mains.index(m)] = 1
+        cum = np.vstack([np.zeros(probs.shape[1]), np.cumsum(probs[order], axis=0)])
+        cum_votes = np.vstack([np.zeros(len(self.mains)), np.cumsum(votes[order], axis=0)])
+        out = list(own)
+        for k, i in enumerate(order):
+            lo = bisect.bisect_left(secs, secs[k] - window)
+            hi = bisect.bisect_right(secs, secs[k] + window)
+            n = hi - lo - 1
+            if n < 1:
+                continue
+            mine, _, my_conf = own[i]
+            # clear evidence: most neighbours are confidently another main folder
+            if mine is not None and self.rules["categories"][mine].get("needs_clear_evidence") and n >= least:
+                v = (cum_votes[hi] - cum_votes[lo] - votes[i]) / n
+                top = int(np.argmax(v))
+                if self.mains[top] != mine and v[top] >= majority:
+                    out[i] = (None, None, my_conf)
+                    continue
+            if mine is not None and my_conf >= keep_from:
+                continue  # sure of itself: keeps its own folder
+            neigh = (cum[hi] - cum[lo] - probs[i]) / n
+            main, sub, conf = self.decide((1 - weight) * probs[i] + weight * neigh)
+            if main is None:
+                continue
+            if main == mine:
+                out[i] = (main, sub, conf)  # same main folder: the neighbours may settle the sub-folder
+                continue
+            mp = self.main_probs(probs[i])
+            m = self.mains.index(main)
+            if mp[m] >= own_min and m in np.argsort(-mp)[:2]:
+                out[i] = (main, sub, conf)
+        return self._absorb(out, probs, order, secs, window, majority, least)
+
+    def _absorb(self, decided, probs, order, secs, window, majority, least):
+        absorbers = {m: set(self.rules["categories"][m].get("absorbs", [])) for m in self.mains}
+        if not any(absorbers.values()):
+            return decided
+        votes = np.zeros((len(decided), len(self.mains)))
+        for i, (m, _, _) in enumerate(decided):
+            if m is not None:
+                votes[i, self.mains.index(m)] = 1
+        cum_votes = np.vstack([np.zeros(len(self.mains)), np.cumsum(votes[order], axis=0)])
+        out = list(decided)
+        for k, i in enumerate(order):
+            mine = decided[i][0]
+            if mine is None:
+                continue
+            lo = bisect.bisect_left(secs, secs[k] - window)
+            hi = bisect.bisect_right(secs, secs[k] + window)
+            n = hi - lo - 1
+            if n < least:
+                continue
+            v = (cum_votes[hi] - cum_votes[lo] - votes[i]) / n
+            top = int(np.argmax(v))
+            event = self.mains[top]
+            if event != mine and mine in absorbers[event] and v[top] >= majority:
+                sub = None
+                if event in self.sub_cols:
+                    at, names = self.sub_cols[event]
+                    sp = probs[i][at:at + len(names)]
+                    j = int(np.argmax(sp))
+                    sub = names[j] if sp[j] >= self.limits["sub_min_confidence"] else self.rules["others"]
+                out[i] = (event, sub, decided[i][2])
+        return out
+
+    def path(self, main, sub):
+        if main is None:
+            return self.rules["unsorted"]
+        return f"{main}/{sub}" if sub else main
+
+    def fold_small(self, paths):
+        """Sub-folders with too few photos -> <main>/others; main folders with too few -> unsorted."""
+        least = int(self.limits.get("min_photos_per_folder", 1))
+        for _ in range(2):  # twice: "others" made from small sub-folders may itself be small
+            counts = {}
+            for p in paths:
+                counts[p] = counts.get(p, 0) + 1
+            small = {p for p, n in counts.items() if n < least and p != self.rules["unsorted"]}
+            if not small:
+                break
+            new = []
+            for p in paths:
+                if p not in small:
+                    new.append(p)
+                elif "/" in p and not p.endswith("/" + self.rules["others"]):
+                    new.append(p.split("/")[0] + "/" + self.rules["others"])
+                else:
+                    new.append(self.rules["unsorted"])
+            paths = new
+        return paths
 
 
-def label_dated_events(cur, client_id, model, preprocess, text_feats, names):
+def classify(model, decider, vecs, times):
+    """[(folder path, confidence)] for photos with CLIP vectors (None = could not be opened)."""
+    ok = [i for i, v in enumerate(vecs) if v is not None]
+    result = [(decider.rules["unsorted"], 0.0)] * len(vecs)
+    if not ok:
+        return result
+    probs = model.probs([vecs[i] for i in ok])
+    decisions = decider.decide_all(probs, [times[i] for i in ok])
+    paths = decider.fold_small([decider.path(m, s) for m, s, _ in decisions])
+    for i, path, (_, _, conf) in zip(ok, paths, decisions):
+        result[i] = (path, conf)
+    return result
+
+
+# ---------- database ----------
+
+def day_name(label, when):
+    return f"{label} {when.day} {when.strftime('%b').lower()}"  # e.g. "marriage/wedding 14 dec"
+
+
+def folder_days(assigned, rules):
+    """{(path, day or None): [(photo_id, taken_at)]}: one folder per path, or one per day where
+    two or more days have at least limits.day_folder_from of its photos (see folder_rules.json)."""
+    least = int(rules["limits"].get("day_folder_from", 10))
+    by_path = {}
+    for photo_id, path, taken in assigned:
+        by_path.setdefault(path, []).append((photo_id, taken))
+    groups = {}
+    for path, photos in by_path.items():
+        counts = {}
+        for _, t in photos:
+            if t:
+                counts[t.date()] = counts.get(t.date(), 0) + 1
+        big = sorted(d for d, n in counts.items() if n >= least)
+        for photo_id, t in photos:
+            if path == rules["unsorted"] or len(big) < 2 or not t:
+                day = None
+            else:
+                day = min(big, key=lambda d: (abs((d - t.date()).days), d))  # its own day, or the nearest big one
+            groups.setdefault((path, day), []).append((photo_id, t))
+    return groups
+
+
+def rebuild_folders(cur, client_id, assigned, rules):
+    """assigned: [(photo_id, path, taken_at)]. Puts each photo into the client's event (folder)
+    for its path (and day, see folder_days). Folders renamed by hand keep their name, photos
+    moved by hand stay."""
+    groups = folder_days(assigned, rules)
+    days = {}
+    for path, day in groups:
+        days.setdefault(path, set()).add(day)
+
+    cur.execute("SELECT id, label, auto_key, label_manual FROM events WHERE client_id = %s", (client_id,))
+    events = cur.fetchall()
+    by_key = {k: (i, lab, man) for i, lab, k, man in events if k}
+    by_label = {lab: (i, lab, man) for i, lab, _, man in events if lab}
     cur.execute(
-        "SELECT id FROM events WHERE client_id = %s AND started_at IS NOT NULL ORDER BY id",
+        "UPDATE photos SET event_id = NULL WHERE client_id = %s AND NOT folder_manual", (client_id,)
+    )
+    # names of folders that keep photos moved by hand
+    cur.execute(
+        "SELECT DISTINCT e.id, e.label FROM events e JOIN photos p ON p.event_id = e.id WHERE e.client_id = %s",
         (client_id,),
     )
-    event_ids = [r[0] for r in cur.fetchall()]
-    for n, event_id in enumerate(event_ids, 1):
-        print(f"  event {n}/{len(event_ids)}")
-        cur.execute(
-            f"SELECT {PICTURE} FROM photos WHERE event_id = %s AND {PICTURE} IS NOT NULL ORDER BY taken_at",
-            (event_id,),
-        )
-        previews = [r[0] for r in cur.fetchall()]
-        if not previews:
-            print(f"  event {event_id}: no previews, skipped")
-            continue
-        # photos spread across the event
-        step = max(1, len(previews) // SAMPLES_PER_EVENT)
-        sample = previews[::step][:SAMPLES_PER_EVENT]
-        scores = category_scores(model, preprocess, sample, text_feats)
-        if scores is None:
-            continue
-        avg = scores.mean(dim=0)
-        best = int(avg.argmax())
-        cur.execute("UPDATE events SET label = %s WHERE id = %s", (names[best], event_id))
-        print(f"  event {event_id}: {names[best]} ({float(avg[best]):.0%}, {len(sample)} photos looked at)")
+    taken_names = {lab: i for i, lab in cur.fetchall() if lab}
+    used = set()
 
+    for (path, day), photos in sorted(groups.items(), key=lambda g: (g[0][0], g[0][1] is None, g[0][1] or 0)):
+        dated = [t for _, t in photos if t]
+        if day is not None and len(days[path]) > 1:
+            name = day_name(path, min(dated))
+        else:
+            name = path
+        key = f"{path}|{day.isoformat() if day else 'all'}"
+        found = by_key.get(key)
+        if found is None or found[0] in used:
+            found = by_label.get(name) if name in by_label and by_label[name][0] not in used else None
+        if found is not None:
+            event_id, old_label, manual = found
+            label = old_label if manual else name
+        else:
+            event_id, label = None, name
+        n = 2
+        while label in taken_names and taken_names[label] != event_id:
+            label = f"{name} {n}"
+            n += 1
+        start = min(dated) if dated else None
+        end = max(dated) if dated else None
+        if event_id is None:
+            cur.execute(
+                "INSERT INTO events (client_id, label, auto_key, started_at, ended_at) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (client_id, label, key, start, end),
+            )
+            event_id = cur.fetchone()[0]
+        else:
+            cur.execute(
+                "UPDATE events SET label = %s, auto_key = %s, started_at = %s, ended_at = %s WHERE id = %s",
+                (label, key, start, end, event_id),
+            )
+        used.add(event_id)
+        taken_names[label] = event_id
+        cur.execute("UPDATE photos SET event_id = %s WHERE id = ANY(%s)", (event_id, [p for p, _ in photos]))
+        print(f"  {label}: {len(photos)} photos")
 
-def label_undated_photos(cur, client_id, model, preprocess, text_feats, names):
-    # start again: earlier undated groups are rebuilt from scratch
     cur.execute(
-        "UPDATE photos SET event_id = NULL WHERE client_id = %s AND event_id IN "
-        "(SELECT id FROM events WHERE client_id = %s AND started_at IS NULL)",
-        (client_id, client_id),
+        "DELETE FROM events e WHERE e.client_id = %s AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.event_id = e.id)",
+        (client_id,),
     )
-    cur.execute("DELETE FROM events WHERE client_id = %s AND started_at IS NULL", (client_id,))
 
+
+def classify_client(conn, cur, client_id, model, decider):
     cur.execute(
-        f"SELECT id, {PICTURE} FROM photos "
-        f"WHERE client_id = %s AND event_id IS NULL AND {PICTURE} IS NOT NULL ORDER BY id",
+        """SELECT id, taken_at, work_path, preview_path, clip_embedding, clip_model
+           FROM photos WHERE client_id = %s AND NOT folder_manual ORDER BY taken_at NULLS LAST, id""",
         (client_id,),
     )
     rows = cur.fetchall()
     if not rows:
+        print("  no photos to sort")
         return
-    print(f"  {len(rows)} photos without a date: labelling each one")
+    vecs = [np.asarray(r[4], dtype=np.float32) if r[4] is not None and r[5] == model.key else None for r in rows]
+    todo = [i for i, v in enumerate(vecs) if v is None]
+    if todo:
+        print(f"  looking at {len(todo)} photos ({model.key})")
+        paths = [picture_of(rows[i][2], rows[i][3]) for i in todo]
+        has = [k for k, p in enumerate(paths) if p]
+        for k, p in enumerate(paths):
+            if not p:
+                print(f"  photo {rows[todo[k]][0]}: no work copy or preview, left unsorted")
+        done = 0
+        for start in range(0, len(has), 64):
+            part = has[start:start + 64]
+            got = model.embed([paths[k] for k in part])
+            for k, v in zip(part, got):
+                if v is None:
+                    continue
+                i = todo[k]
+                vecs[i] = v
+                cur.execute(
+                    "UPDATE photos SET clip_embedding = %s, clip_model = %s WHERE id = %s",
+                    (v.tolist(), model.key, rows[i][0]),
+                )
+            conn.commit()  # vectors are kept even if the run stops half way
+            done += len(part)
+            print(f"  looked at {done}/{len(has)}", flush=True)
 
-    groups = {}
-    for i in range(0, len(rows), BATCH):
-        chunk = rows[i:i + BATCH]
-        ok = []
-        images = []
-        for photo_id, preview in chunk:
-            try:
-                images.append(open_for_clip(preview))
-                ok.append(photo_id)
-            except Exception as e:  # noqa: BLE001
-                print(f"  could not open {preview}: {e}")
-        if not images:
-            continue
-        with torch.no_grad():
-            feats = model.encode_image(torch.stack([preprocess(im) for im in images]))
-            feats = feats / feats.norm(dim=-1, keepdim=True)
-            best = (feats @ text_feats.T).argmax(dim=-1).tolist()
-        for photo_id, b in zip(ok, best):
-            groups.setdefault(names[b], []).append(photo_id)
-        print(f"  undated {min(i + BATCH, len(rows))}/{len(rows)}")
-
-    for label, ids in sorted(groups.items()):
+    result = classify(model, decider, vecs, [r[1] for r in rows])
+    for r, (path, conf) in zip(rows, result):
         cur.execute(
-            "INSERT INTO events (client_id, label) VALUES (%s, %s) RETURNING id",
-            (client_id, label),
+            "UPDATE photos SET folder_auto = %s, folder_confidence = %s WHERE id = %s",
+            (path, round(conf, 3), r[0]),
         )
-        event_id = cur.fetchone()[0]
-        cur.execute("UPDATE photos SET event_id = %s WHERE id = ANY(%s)", (event_id, ids))
-        print(f"  undated -> {label}: {len(ids)} photos")
-
-
-def merge_small_folders(cur, client_id):
-    cur.execute(
-        "SELECT e.label, count(p.id) FROM events e JOIN photos p ON p.event_id = e.id "
-        "WHERE e.client_id = %s AND e.label IS NOT NULL GROUP BY e.label",
-        (client_id,),
-    )
-    small = [label for label, n in cur.fetchall() if n < MIN_PHOTOS_PER_FOLDER and label != OTHER]
-    if not small:
-        return
-    cur.execute(
-        "UPDATE events SET label = %s WHERE client_id = %s AND label = ANY(%s)",
-        (OTHER, client_id, small),
-    )
-    # undated "other" groups become one
-    cur.execute(
-        "SELECT id FROM events WHERE client_id = %s AND label = %s AND started_at IS NULL ORDER BY id",
-        (client_id, OTHER),
-    )
-    ids = [r[0] for r in cur.fetchall()]
-    if len(ids) > 1:
-        cur.execute("UPDATE photos SET event_id = %s WHERE event_id = ANY(%s)", (ids[0], ids[1:]))
-        cur.execute("DELETE FROM events WHERE id = ANY(%s)", (ids[1:],))
-    print(f"  only {MIN_PHOTOS_PER_FOLDER - 1} photo, moved to '{OTHER}': {', '.join(sorted(small))}")
-
-
-def day_name(label, when):
-    return f"{label} {when.day} {when.strftime('%b').lower()}"  # e.g. "biday 14 dec"
-
-
-def unique_labels(cur, client_id):
-    """No two folders with the same name: events of a client that got the same label on
-    different days keep their own folder, named with the day ("biday 14 dec", "biday 15 dec";
-    a second one on the same day gets " 2"). Undated groups with the same label become one."""
-    cur.execute(
-        "SELECT label FROM events WHERE client_id = %s AND label IS NOT NULL "
-        "GROUP BY label HAVING count(*) > 1",
-        (client_id,),
-    )
-    for (label,) in cur.fetchall():
-        cur.execute(
-            "SELECT id FROM events WHERE client_id = %s AND label = %s AND started_at IS NULL ORDER BY id",
-            (client_id, label),
-        )
-        undated = [r[0] for r in cur.fetchall()]
-        if len(undated) > 1:
-            cur.execute("UPDATE photos SET event_id = %s WHERE event_id = ANY(%s)", (undated[0], undated[1:]))
-            cur.execute("DELETE FROM events WHERE id = ANY(%s)", (undated[1:],))
-        cur.execute(
-            "SELECT id, started_at FROM events WHERE client_id = %s AND label = %s "
-            "AND started_at IS NOT NULL ORDER BY started_at, id",
-            (client_id, label),
-        )
-        dated = cur.fetchall()
-        if len(dated) + min(len(undated), 1) < 2:
-            continue
-        cur.execute("SELECT label FROM events WHERE client_id = %s AND label IS NOT NULL", (client_id,))
-        taken = {r[0] for r in cur.fetchall()}
-        names = []
-        for event_id, started in dated:
-            name, n = day_name(label, started), 2
-            while name in taken:
-                name, n = f"{day_name(label, started)} {n}", n + 1
-            taken.add(name)
-            cur.execute("UPDATE events SET label = %s WHERE id = %s", (name, event_id))
-            names.append(name)
-        print(f"  '{label}' was on {len(dated)} days: {', '.join(names)}")
+    rebuild_folders(cur, client_id, [(r[0], path, r[1]) for r, (path, _) in zip(rows, result)], decider.rules)
 
 
 def main():
     only = client_filter()
-    model, preprocess, tokenizer = load_model()
-    names = list(CATEGORIES.keys())
-    text_feats = encode_text(model, tokenizer, list(CATEGORIES.values()))
+    rules = load_rules()
+    decider = Decider(rules)
+    print(f"Loading {rules['model']['name']} ...", flush=True)
+    model = FolderModel(rules)
 
     conn = psycopg2.connect(**load_config())
     try:
-        with conn, conn.cursor() as cur:
+        with conn.cursor() as cur:
             if only is None:
                 cur.execute("SELECT id FROM clients ORDER BY id")
                 client_ids = [r[0] for r in cur.fetchall()]
@@ -276,10 +484,8 @@ def main():
                 client_ids = [only]
             for client_id in client_ids:
                 print(f"Client {client_id}")
-                label_dated_events(cur, client_id, model, preprocess, text_feats, names)
-                label_undated_photos(cur, client_id, model, preprocess, text_feats, names)
-                merge_small_folders(cur, client_id)
-                unique_labels(cur, client_id)
+                classify_client(conn, cur, client_id, model, decider)
+                conn.commit()
     finally:
         conn.close()
 

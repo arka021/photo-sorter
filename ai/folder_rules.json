@@ -1,0 +1,244 @@
+{
+  "_help": [
+    "Folder names and confidence limits for classify_events.py. Edit freely, then run the 'Labelling events' step again (Settings) - no new import needed.",
+    "categories: every main folder has 'prompts' (used in step 1: which main folder). A main folder may also have 'subs' (step 2: which sub-folder, each with its own prompts).",
+    "A prompt describes what a photo of that folder looks like, in plain English. Several prompts per folder work better than one.",
+    "A main folder may have its own 'min_confidence' (stricter than limits.min_confidence) and 'needs_clear_evidence': true (see neighbours), as marriage has.",
+    "An event folder may list 'absorbs': general kinds of photo (party, family, food, ...) that join it when most photos taken around them (see neighbours) are that event, e.g. guests posing at a birthday go into birthday.",
+    "Confidences are 0..1. Higher limits = fewer mistakes, more photos in 'unsorted'.",
+    "Keys that start with _ are notes and are ignored."
+  ],
+
+  "model": {
+    "_note": "open_clip model, runs offline on the CPU. ViT-L-14 / laion2b_s32b_b82k: 1.7 GB, about 4x slower than ViT-B-32, clearly more accurate. ViT-B-32 / laion2b_s34b_b79k: 0.6 GB, fast, makes more mistakes.",
+    "name": "ViT-L-14",
+    "pretrained": "laion2b_s32b_b82k"
+  },
+
+  "limits": {
+    "_note": "min_confidence: the main folder must get at least this, else 'unsorted'. min_margin: and be at least this far ahead of the second best. sub_min_confidence: the sub-folder must get at least this (within its main folder), else '<main>/others'. min_photos_per_folder: a sub-folder with fewer photos goes into '<main>/others', a main folder with fewer goes into 'unsorted'. day_folder_from: the same folder on different days becomes one folder per day ('marriage/wedding 14 dec') only for days with at least this many of its photos, and only if two or more days have that many; smaller days join the nearest such day. 'unsorted' is never split by day.",
+    "min_confidence": 0.45,
+    "min_margin": 0.15,
+    "sub_min_confidence": 0.40,
+    "min_photos_per_folder": 2,
+    "day_folder_from": 10
+  },
+
+  "neighbours": {
+    "_note": "Photos taken within 'minutes' of each other help each other. A photo that is unsure (unsorted, or less sure than 'keep_own_from') gets its scores mixed with its neighbours' average ('weight' 0..1) and joins the folder that gives, but only if its own scores give that main folder at least 'own_min' and it is one of its own two best, so a photo that looks different is never pulled in. A main folder with needs_clear_evidence is not given to a photo when at least 'majority' of its neighbours (and at least 'least_neighbours' of them) are clearly another main folder: it goes to unsorted. weight 0 turns all this off.",
+    "minutes": 20,
+    "weight": 0.5,
+    "own_min": 0.25,
+    "keep_own_from": 0.75,
+    "majority": 0.6,
+    "least_neighbours": 4
+  },
+
+  "unsorted": "unsorted",
+  "others": "others",
+
+  "categories": {
+    "marriage": {
+      "min_confidence": 0.60,
+      "needs_clear_evidence": true,
+      "absorbs": ["party", "family", "kids", "food", "portrait", "everyday", "festival"],
+      "prompts": [
+        "a photo from an Indian wedding with the bride and groom",
+        "a bride in a red bridal saree with gold jewellery and a decorated forehead",
+        "a Bengali groom wearing a white topor headdress and a garland",
+        "a Hindu wedding ritual with a priest, a holy fire and the couple",
+        "a haldi ceremony with turmeric and yellow marigold decoration",
+        "wedding gift trays decorated for the bride"
+      ],
+      "subs": {
+        "gaye holud": [
+          "a photo of a gaye holud or haldi ceremony with turmeric paste on the face",
+          "a stage decorated with yellow marigold flowers and yellow curtains for a haldi ceremony",
+          "people in yellow clothes applying turmeric to the bride or groom",
+          "a groom in a kurta standing in front of yellow marigold flower decoration"
+        ],
+        "mehendi": [
+          "a mehendi ceremony: a woman getting dark brown henna paste applied on her hands with a cone",
+          "hands and arms fully covered in intricate dark brown henna patterns"
+        ],
+        "details": [
+          "a close-up of a bride's hands with gold bangles, rings and red and white bangles",
+          "a close-up of bridal gold jewellery, a necklace or earrings",
+          "a detail shot of the bride and groom holding hands"
+        ],
+        "wedding": [
+          "a photo of an Indian wedding ceremony with the bride in a red saree and the groom",
+          "a Bengali bride and groom wearing big flower garlands",
+          "a Bengali groom wearing a white conical topor headdress",
+          "a bride wearing a red Banarasi saree, gold bridal jewellery and a mukut",
+          "a wedding ritual with a priest and a holy fire",
+          "elders blessing the bride and groom sitting on decorated chairs at a wedding",
+          "the bride and groom sitting in front of a red flower wedding backdrop"
+        ],
+        "reception": [
+          "a wedding reception with the newly married couple standing on a decorated stage with guests",
+          "the bride and groom posing with guests at a wedding reception party"
+        ],
+        "biday": [
+          "a crying bride saying goodbye to her family at the end of the wedding",
+          "a bride leaving her parents' home in a decorated wedding car",
+          "a bride throwing rice over her shoulder at the farewell ceremony"
+        ],
+        "tattwa": [
+          "decorated wedding gift trays with a saree, sweets and cosmetics",
+          "wedding gifts wrapped in cellophane and arranged on trays",
+          "traditional Bengali wedding gift trays decorated with flowers"
+        ],
+        "couple shoot": [
+          "a bride and groom in traditional wedding clothes posing together outdoors",
+          "a romantic photo shoot of a newly married Indian couple",
+          "a Bengali bride in a red saree and a groom with a topor walking together"
+        ]
+      }
+    },
+
+    "travel": {
+      "prompts": [
+        "a travel photo of a scenic outdoor place",
+        "a landscape with mountains, a river, a forest road or the sea",
+        "a tourist at a famous place, monument or city street"
+      ],
+      "subs": {
+        "road side": [
+          "a travel photo on a road through a forest",
+          "a highway or country road with trees on both sides",
+          "people walking along a roadside on a trip"
+        ],
+        "hill point": [
+          "a travel photo at a hill viewpoint overlooking mountains",
+          "snow covered mountains and valleys",
+          "a scenic mountain landscape with hills and clouds"
+        ],
+        "river": [
+          "a travel photo at a river bank or lake with water",
+          "a river at sunset with the water shining",
+          "people walking beside a lake or river"
+        ],
+        "natural view": [
+          "a landscape photo of green fields, forest or a waterfall",
+          "a beautiful natural scenery with trees and sky",
+          "a sunrise or sunset over a natural landscape"
+        ],
+        "beach": [
+          "a travel photo at a beach with the sea and sand",
+          "ocean waves on a sandy beach"
+        ],
+        "monument": [
+          "a tourist photo at a famous monument, fort, palace or temple",
+          "an old historic building or heritage site"
+        ],
+        "city": [
+          "a photo of busy city streets, buildings and traffic",
+          "a street market in a town with shops and people",
+          "a city skyline with tall buildings"
+        ]
+      }
+    },
+
+    "birthday": {
+      "absorbs": ["party", "family", "kids", "food", "portrait", "everyday"],
+      "prompts": [
+        "a photo of a birthday party with a cake and candles",
+        "a child's birthday party with balloons and decorations",
+        "a decorated birthday cake on a table",
+        "family and guests celebrating a baby's first birthday with pink balloons",
+        "a birthday party venue decorated with balloons, teddy bears and a name sign"
+      ]
+    },
+    "party": {
+      "prompts": [
+        "a photo of a party with people dancing",
+        "friends celebrating at a night party with drinks",
+        "a well dressed woman in a party gown posing at an event",
+        "guests in festive clothes posing together at a party venue"
+      ]
+    },
+    "stage show": {
+      "prompts": [
+        "a photo of a singer performing on stage at a concert",
+        "a musician playing guitar on a dark stage with spotlights",
+        "a concert audience in front of a lit stage",
+        "a dance or theatre performance on stage"
+      ]
+    },
+    "festival": {
+      "needs_clear_evidence": true,
+      "absorbs": ["party", "family", "kids", "food", "portrait", "everyday"],
+      "prompts": [
+        "a photo of a Durga puja pandal or a religious festival with idols",
+        "people celebrating a festival with lights, diyas or fireworks",
+        "a puja ritual at a temple with idols of gods"
+      ]
+    },
+    "portrait": {
+      "prompts": [
+        "a posed portrait photo of one person",
+        "a fashion portrait of a woman in a studio",
+        "a close-up portrait of a person's face"
+      ]
+    },
+    "family": {
+      "prompts": [
+        "a casual family photo at home",
+        "a father or mother holding their baby",
+        "people sitting and talking in a living room at home",
+        "a family posing together at home"
+      ]
+    },
+    "kids": {
+      "prompts": [
+        "a photo of a baby or a young child playing",
+        "children playing at a playground"
+      ]
+    },
+    "pets": {
+      "prompts": [
+        "a photo of a pet dog or cat",
+        "a cute puppy or kitten"
+      ]
+    },
+    "food": {
+      "prompts": [
+        "a photo of food on a plate or a table",
+        "desserts, sweets and pastries on a buffet",
+        "a close-up of a meal or snacks"
+      ]
+    },
+    "sports": {
+      "prompts": [
+        "a photo of people playing a sport or game",
+        "a football or cricket match"
+      ]
+    },
+    "school": {
+      "prompts": [
+        "a photo at a school or college",
+        "students at a graduation ceremony"
+      ]
+    },
+    "documents": {
+      "prompts": [
+        "a photo of a document, receipt, form or text",
+        "a screenshot of a phone or computer screen"
+      ]
+    },
+    "old photos": {
+      "prompts": [
+        "an old faded vintage photograph or a scanned print",
+        "an old black and white family photo"
+      ]
+    },
+    "everyday": {
+      "prompts": [
+        "a random everyday photo of an object",
+        "a blurry or accidental photo of a floor or wall",
+        "an ordinary photo of a room interior"
+      ]
+    }
+  }
+}

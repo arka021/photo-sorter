@@ -2,7 +2,9 @@
 Phase 5: organise photos into real folders, without moving or copying the originals.
 Each photo is HARD-LINKED (same file, shown in more than one folder, takes no extra space):
 
-    sorted/<client>/<event>/          -> every photo of that event
+    sorted/<client>/<folder>/         -> every photo of that folder, two levels where the folder
+                                         has a main and a sub part: marriage/wedding/, travel/river/,
+                                         or one level: birthday/, unsorted/
     sorted/<client>/people/person_N/  -> every photo where person N appears
                                          (or people/<name>/ once named in the web app)
     sorted/<client>/review - blurry/       -> photos that look blurred
@@ -44,6 +46,12 @@ def safe_name(text):
     bad = '<>:"/\\|?*'
     out = "".join("_" if c in bad else c for c in str(text))
     return out.strip() or "unknown"
+
+
+def folder_parts(label):
+    """Folder path of an event label: "marriage/wedding" -> ["marriage", "wedding"]."""
+    parts = [safe_name(p) for p in str(label or "unlabeled").split("/") if p.strip()]
+    return parts or ["unlabeled"]
 
 
 def place(src: Path, dest_dir: Path, name: str):
@@ -150,9 +158,9 @@ def main():
                 name = f"{photo_id}_{src.name}"  # photo id keeps names unique
                 client_dir = OUTPUT_DIR / safe_name(client)
 
-                event_folder = safe_name(label or "unlabeled")
-                place(src, client_dir / event_folder, name)
-                folders[f"{safe_name(client)}/{event_folder}"] += 1
+                parts = folder_parts(label)
+                place(src, client_dir.joinpath(*parts), name)
+                folders[f"{safe_name(client)}/{'/'.join(parts)}"] += 1
                 event_links += 1
 
                 for person in sorted(people.get(photo_id, [])):

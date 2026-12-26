@@ -804,3 +804,11 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .album-page { background: #fff; aspect-ratio: 297 / 210; border: 1px solid var(--line-strong); padding: 4%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3%; max-height: 62vh; margin: 0 auto; max-width: 100%; }
 .album-page img { min-height: 0; flex: 1 1 0; max-width: 100%; object-fit: contain; }
 .album-page-title { color: #1d1b2c; font-size: 26px; font-weight: 700; text-align: center; overflow-wrap: anywhere; }
+
+/* two-level folders: main folder heading, its sub-folders indented under it */
+.folder-main { display: flex; align-items: center; gap: 12px; margin: 6px 0 -10px; font-size: 1rem; font-weight: 600; }
+.event-row.in-main { margin-left: 22px; padding-left: 14px; border-left: 2px solid var(--line, rgba(127,127,127,.25)); }
+.folder-why { margin-top: 6px; }
+
+/* push the following buttons to the right */
+.review-bar .grow, .modal-actions .grow, .move-bar-top .grow { flex: 1; }

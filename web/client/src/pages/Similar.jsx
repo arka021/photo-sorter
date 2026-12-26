@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, fmtDate, fmtNum, plural, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
-import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
+import { Lightbox, MoveBar, Thumb } from '../components/PhotoGrid.jsx';
 
 // Similar photos (burst shots) of one client, with the best one of each group first.
 // Two views: the groups themselves, and "Best photos" = the best of every group plus all
@@ -17,17 +17,40 @@ export function useSimilar(clientId, refresh) {
 
 const byTime = (a, b) => String(a.taken_at ?? '9').localeCompare(String(b.taken_at ?? '9')) || a.id - b.id;
 
-export function SimilarTab({ data, onChanged }) {
+// the best photo of every similar group, plus every photo with nothing similar
+export const bestPhotos = ({ groups, singles }) => [...groups.map((g) => g.members[0]), ...singles].sort(byTime);
+
+export function SimilarTab({ clientId, data, onChanged }) {
   const [view, setView] = useState('groups');
+  const [sel, setSel] = useState(null); // Set of ticked photo ids while selecting best photos
   const [count, setCount] = useState(PAGE.groups);
   const [open, setOpen] = useState(null); // { photos, index }
   const [busy, setBusy] = useState(false);
 
   const { groups, singles, ungrouped } = data;
-  const best = [...groups.map((g) => g.members[0]), ...singles].sort(byTime);
+  const best = bestPhotos(data);
   const list = view === 'groups' ? groups : best;
   const shown = list.slice(0, count);
-  const show = (next) => { setView(next); setCount(PAGE[next]); };
+  const show = (next) => { setView(next); setCount(PAGE[next]); setSel(null); };
+  const selectAllBest = () => { show('best'); setSel(new Set(best.map((p) => p.id))); };
+  const toggle = (id) => setSel((old) => {
+    const next = new Set(old);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  // the ticked photos join the Best Photos group (Albums tab); nothing is moved on disk
+  const addToGroup = async () => {
+    setBusy(true);
+    try {
+      await api(`/api/clients/${clientId}/best-group/photos`, { method: 'POST', body: { ids: [...sel], add: true } });
+      alert(`${plural(sel.size, 'photo')} added to the Best Photos group (Albums tab).`);
+      setSel(null);
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const choose = async (body) => {
     setBusy(true);
@@ -57,7 +80,19 @@ export function SimilarTab({ data, onChanged }) {
         <span className="muted small">
           {view === 'groups' ? 'Photos taken within a few seconds that look alike' : 'The best of each group, and photos with nothing similar'}
         </span>
+        <span className="grow" />
+        {sel === null && best.length > 0 && (
+          <button className="btn" onClick={selectAllBest}><Icon name="check" size={16} /> Select all best photos</button>
+        )}
       </div>
+      {sel !== null && (
+        <MoveBar ids={[...sel]} allIds={best.map((p) => p.id)} setPicked={setSel} onCancel={() => setSel(null)}
+          onMoved={() => { setSel(null); onChanged(); }}>
+          <button className="btn primary" disabled={!sel.size || busy} onClick={addToGroup}>
+            <Icon name="plus" size={16} /> Add to Best Photos group
+          </button>
+        </MoveBar>
+      )}
 
       {!shown.length && (
         <div className="empty-state">
@@ -76,7 +111,10 @@ export function SimilarTab({ data, onChanged }) {
       )}
       {view === 'best' && shown.length > 0 && (
         <div className="photo-grid">
-          {shown.map((p, i) => <Thumb key={p.id} id={p.id} name={p.name} onClick={() => setOpen({ photos: shown, index: i })} />)}
+          {shown.map((p, i) => (
+            <Thumb key={p.id} id={p.id} name={p.name} selected={sel ? sel.has(p.id) : undefined}
+              onClick={() => (sel ? toggle(p.id) : setOpen({ photos: shown, index: i }))} />
+          ))}
         </div>
       )}
 

@@ -2,6 +2,11 @@
 Phase 3 (part 1): group a client's photos into events by time.
 Photos taken close together (less than GAP_HOURS apart) belong to the same event.
 Photos without a date are left without an event.
+classify_events.py then splits these events into folders by what is in each photo.
+
+Photos moved to another folder by hand in the web app (photos.folder_manual) keep their folder,
+and folders renamed by hand (events.label_manual) are kept, so classify_events.py can give their
+photos back to them under the same name.
 
 Usage (from the ai folder, venv active):
     python group_events.py               # every client
@@ -32,7 +37,7 @@ def main():
                 cur.execute(
                     """
                     SELECT id, taken_at FROM photos
-                    WHERE client_id = %s AND taken_at IS NOT NULL
+                    WHERE client_id = %s AND taken_at IS NOT NULL AND NOT folder_manual
                     ORDER BY taken_at
                     """,
                     (client_id,),
@@ -42,9 +47,15 @@ def main():
                     print(f"Client {client_id}: no dated photos, skipped")
                     continue
 
-                # Remove old events for this client, then rebuild them
-                cur.execute("UPDATE photos SET event_id = NULL WHERE client_id = %s", (client_id,))
-                cur.execute("DELETE FROM events WHERE client_id = %s", (client_id,))
+                # Rebuild this client's events; photos and folder names set by hand stay
+                cur.execute(
+                    "UPDATE photos SET event_id = NULL WHERE client_id = %s AND NOT folder_manual", (client_id,)
+                )
+                cur.execute(
+                    "DELETE FROM events e WHERE e.client_id = %s AND NOT e.label_manual "
+                    "AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.event_id = e.id)",
+                    (client_id,),
+                )
 
                 gap = timedelta(hours=GAP_HOURS)
                 event_id = None
