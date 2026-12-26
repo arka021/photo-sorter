@@ -164,6 +164,8 @@ export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
         <div className="notice">{plural(ungrouped, 'photo')} not compared yet. Run “Picking the best photos” in Settings.</div>
       )}
       <div className="similar-stats">
+        <div className="stat"><div className="stat-label">Total photos</div><div className="stat-value">{fmtNum(inGroups + singles.length)}</div>
+          <div className="muted small">{fmtNum(singles.length)} with nothing similar</div></div>
         <div className="stat"><div className="stat-label">Similar groups</div><div className="stat-value">{fmtNum(groups.length)}</div></div>
         <div className="stat"><div className="stat-label">Photos in these groups</div><div className="stat-value">{fmtNum(inGroups)}</div></div>
         <div className="stat"><div className="stat-label">Best photos selected</div><div className="stat-value">{fmtNum(picked)}</div>

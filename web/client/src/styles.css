@@ -819,7 +819,7 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .best-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 
 /* Similar tab: counts and "Keep all best photos" */
-.similar-stats { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)) minmax(240px, 1.3fr); gap: 14px; margin-bottom: 18px; align-items: stretch; }
+.similar-stats { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)) minmax(230px, 1.3fr); gap: 14px; margin-bottom: 18px; align-items: stretch; }
 .similar-stats .stat { padding: 12px 16px 14px; }
 .similar-stats .stat-value { font-size: 24px; }
 .similar-keep { display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 10px 4px; }
