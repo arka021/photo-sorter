@@ -58,8 +58,8 @@ export const labelTone = (label) => {
 export async function deleteClient(c) {
   const ok = confirm(
     `Delete "${c.name}"?\n\n`
-    + 'This removes its photos, events and people from the app, its previews, '
-    + `and the sorted\\${c.name} folder.\n\nYour original photo files are NOT deleted.`,
+    + 'This removes its photos, events, people and albums from the app, its previews, '
+    + `and the sorted\\${c.name} folder.\n\nYour original photo files and exported album folders are NOT deleted.`,
   );
   if (!ok) return false;
   try {

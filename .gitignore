@@ -6,6 +6,7 @@ app-settings.json
 
 # ---- installed / built (made again with pip install, npm install, npm run build) ----
 ai/venv/
+ai/models/
 **/__pycache__/
 *.pyc
 web/node_modules/
@@ -16,6 +17,9 @@ web/client/dist/
 previews/
 sorted/
 duplicates_backup/
+review_backup/
+albums/
+edited/
 reels/
 templates/
 favorites/
@@ -35,3 +39,26 @@ backup-before-redesign/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---- safety net: never upload these, wherever they are ----
+venv/
+.venv/
+node_modules/
+*.pem
+*.key
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.tif
+*.tiff
+*.nef
+*.cr2
+*.cr3
+*.arw
+*.dng
+*.orf
+*.raf
+*.rw2
+# pictures that belong to the web app itself may go here
+!web/client/public/**

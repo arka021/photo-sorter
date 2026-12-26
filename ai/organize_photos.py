@@ -5,6 +5,11 @@ Each photo is HARD-LINKED (same file, shown in more than one folder, takes no ex
     sorted/<client>/<event>/          -> every photo of that event
     sorted/<client>/people/person_N/  -> every photo where person N appears
                                          (or people/<name>/ once named in the web app)
+    sorted/<client>/review - blurry/       -> photos that look blurred
+    sorted/<client>/review - closed eyes/  -> someone's eyes look closed
+    sorted/<client>/review - not sure/     -> eyes half closed, or could not be measured
+The review folders need the scores from quality_check.py. Those photos stay in their event
+folder too, and photos marked "Keep" are left out.
 
 Usage (from the ai folder, venv active):
     python organize_photos.py                       # every client
@@ -28,6 +33,12 @@ from scan_exif import client_filter, load_config
 
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "sorted"
 
+# which photos go into the review folders (scores: see quality_check.py)
+# sharpness lower than this = blurry; whole photos (no faces) score higher than faces do
+BLURRY_BELOW = {"face": 100, "photo": 300}
+EYES_CLOSED_FROM = 0.5   # blink score from here = closed
+EYES_UNSURE_FROM = 0.3   # from here up to EYES_CLOSED_FROM = not sure
+
 
 def safe_name(text):
     bad = '<>:"/\\|?*'
@@ -44,6 +55,39 @@ def place(src: Path, dest_dir: Path, name: str):
         os.link(src, dest)  # hard link: no extra space
     except OSError:
         shutil.copy2(src, dest)  # fallback if the drives differ
+
+
+def review_folders(cur):
+    """{photo_id: [review folder, ...]} for the doubtful photos."""
+    cur.execute(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() "
+        "AND (table_name, column_name) IN (('photos', 'blur_score'), ('faces', 'eye_status'))"
+    )
+    if cur.fetchone()[0] < 2:
+        return {}  # quality_check.py never ran on this database
+    cur.execute(
+        """
+        SELECT p.id, p.blur_score, p.blur_source, p.keep_blurry, p.keep_eyes,
+               max(greatest(f.blink_left, f.blink_right)),
+               coalesce(bool_or(f.eye_status = 'unreadable'), false)
+        FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
+        WHERE p.quality_checked_at IS NOT NULL
+        GROUP BY p.id
+        """
+    )
+    out = {}
+    for photo_id, blur, source, keep_blurry, keep_eyes, blink, unreadable in cur.fetchall():
+        found = []
+        if not keep_blurry and blur is not None and blur < BLURRY_BELOW[source]:
+            found.append("review - blurry")
+        if not keep_eyes:
+            if blink is not None and blink >= EYES_CLOSED_FROM:
+                found.append("review - closed eyes")
+            elif unreadable or (blink is not None and blink >= EYES_UNSURE_FROM):
+                found.append("review - not sure")
+        if found:
+            out[photo_id] = found
+    return out
 
 
 def clean(client_dir: Path):
@@ -88,6 +132,8 @@ def main():
                 cur.execute("SELECT cluster, name FROM people")
                 names = dict(cur.fetchall())
 
+            review = review_folders(cur)
+
             if do_clean:
                 for client in sorted({row[2] for row in photos}):
                     clean(OUTPUT_DIR / safe_name(client))
@@ -114,6 +160,10 @@ def main():
                     place(src, client_dir / "people" / folder, name)
                     folders[f"{safe_name(client)}/people/{folder}"] += 1
                     person_links += 1
+
+                for folder in review.get(photo_id, []):
+                    place(src, client_dir / folder, name)
+                    folders[f"{safe_name(client)}/{folder}"] += 1
 
                 if i % 50 == 0 or i == len(photos):
                     print(f"  done {i}/{len(photos)}")
