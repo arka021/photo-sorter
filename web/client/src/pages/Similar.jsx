@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, fmtDate, fmtNum, plural, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
-import { Lightbox, MoveBar, Thumb } from '../components/PhotoGrid.jsx';
+import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 
-// Similar photos (burst shots) of one client, with the best one of each group first.
-// Two views: the groups themselves, and "Best photos" = the best of every group plus all
-// photos that have nothing similar. Nothing here moves or deletes a file.
+// Similar photos (burst shots) of one client. Photos stay in capture-time order: choosing the
+// best photo only moves the "Best photo" badge, never a photo or a group, so the page keeps its
+// scroll position. Two views: the groups, and "Best photos" = the best of every group plus all
+// photos that have nothing similar. Choosing or selecting never moves a file; only "Move the
+// rest to Backup" does, after the count is confirmed.
 
 const PAGE = { groups: 30, best: 120 }; // groups / photos drawn at a time
 
@@ -16,35 +18,52 @@ export function useSimilar(clientId, refresh) {
 }
 
 const byTime = (a, b) => String(a.taken_at ?? '9').localeCompare(String(b.taken_at ?? '9')) || a.id - b.id;
+const bestOf = (g) => g.members.find((m) => m.best) || g.members[0];
 
 // the best photo of every similar group, plus every photo with nothing similar
-export const bestPhotos = ({ groups, singles }) => [...groups.map((g) => g.members[0]), ...singles].sort(byTime);
+export const bestPhotos = ({ groups, singles }) => [...groups.map(bestOf), ...singles].sort(byTime);
 
-export function SimilarTab({ clientId, data, onChanged }) {
+export function SimilarTab({ clientId, data, onChanged, onMovedToBackup }) {
   const [view, setView] = useState('groups');
-  const [sel, setSel] = useState(null); // Set of ticked photo ids while selecting best photos
   const [count, setCount] = useState(PAGE.groups);
   const [open, setOpen] = useState(null); // { photos, index }
   const [busy, setBusy] = useState(false);
+  const [onlyBest, setOnlyBest] = useState(false); // "Select all best photos": the others are hidden
+  // the groups as shown; a choice changes them here at once, the reload only confirms it
+  const [groups, setGroups] = useState(data.groups);
+  useEffect(() => setGroups(data.groups), [data.groups]);
 
-  const { groups, singles, ungrouped } = data;
-  const best = bestPhotos(data);
+  const { singles, ungrouped } = data;
+  const best = bestPhotos({ groups, singles });
+  const rest = groups.reduce((n, g) => n + g.members.length - 1, 0);
   const list = view === 'groups' ? groups : best;
   const shown = list.slice(0, count);
-  const show = (next) => { setView(next); setCount(PAGE[next]); setSel(null); };
-  const selectAllBest = () => { show('best'); setSel(new Set(best.map((p) => p.id))); };
-  const toggle = (id) => setSel((old) => {
-    const next = new Set(old);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
-  });
-  // the ticked photos join the Best Photos group (Albums tab); nothing is moved on disk
+  const show = (next) => { setView(next); setCount(PAGE[next]); };
+
+  // "Make best" / "Use score instead": only the badge moves, in place
+  const choose = async (group, body) => {
+    const before = groups;
+    if (!body.auto) {
+      setGroups((gs) => gs.map((g) => (g.group_id !== group.group_id ? g
+        : { ...g, members: g.members.map((m) => ({ ...m, best: m.id === body.id, picked_best: m.id === body.id })) })));
+    }
+    setBusy(true);
+    try {
+      await api('/api/similar/best', { method: 'POST', body });
+      onChanged(); // the reload keeps the page as it is (same order), it only fills in the score choice
+    } catch (e) {
+      setGroups(before);
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const addToGroup = async () => {
     setBusy(true);
     try {
-      await api(`/api/clients/${clientId}/best-group/photos`, { method: 'POST', body: { ids: [...sel], add: true } });
-      alert(`${plural(sel.size, 'photo')} added to the Best Photos group (Albums tab).`);
-      setSel(null);
+      await api(`/api/clients/${clientId}/best-group/photos`, { method: 'POST', body: { ids: best.map((p) => p.id), add: true } });
+      alert(`${plural(best.length, 'best photo')} added to the Best Photos group (Albums tab).`);
     } catch (e) {
       alert(e.message);
     } finally {
@@ -52,15 +71,27 @@ export function SimilarTab({ clientId, data, onChanged }) {
     }
   };
 
-  const choose = async (body) => {
+  // the only action here that moves files: every photo that is not the best of its group
+  const moveRest = async () => {
+    if (!rest) return;
+    const ok = window.confirm(
+      `Move ${plural(rest, 'photo')} to Backup › Similar?\n\n`
+      + `These are the photos that are not the best of their group (${plural(groups.length, 'group')}). `
+      + 'The best photo of each group stays. The files are moved to backup/similar/, never deleted, '
+      + 'and each one can be put back with Restore on the Backup tab.',
+    );
+    if (!ok) return;
     setBusy(true);
     try {
-      await api('/api/similar/best', { method: 'POST', body });
+      const r = await api('/api/similar/backup', { method: 'POST', body: { client: Number(clientId), count: rest, confirm: true } });
+      if (r.skipped?.length) alert(`${plural(r.moved, 'photo')} moved. Not moved:\n${r.skipped.slice(0, 10).join('\n')}${r.skipped.length > 10 ? `\n… and ${r.skipped.length - 10} more` : ''}`);
+      setOnlyBest(false);
     } catch (e) {
       alert(e.message);
     } finally {
       setBusy(false);
       onChanged();
+      onMovedToBackup?.();
     }
   };
 
@@ -81,17 +112,26 @@ export function SimilarTab({ clientId, data, onChanged }) {
           {view === 'groups' ? 'Photos taken within a few seconds that look alike' : 'The best of each group, and photos with nothing similar'}
         </span>
         <span className="grow" />
-        {sel === null && best.length > 0 && (
-          <button className="btn" onClick={selectAllBest}><Icon name="check" size={16} /> Select all best photos</button>
+        {view === 'groups' && groups.length > 0 && (onlyBest
+          ? <button className="btn" onClick={() => setOnlyBest(false)}>Show all</button>
+          : <button className="btn" onClick={() => setOnlyBest(true)}><Icon name="check" size={16} /> Select all best photos</button>)}
+        {rest > 0 && (
+          <button className="btn" disabled={busy} onClick={moveRest} title="The photos that are not the best of their group">
+            Move the rest to Backup <span className="count">{fmtNum(rest)}</span>
+          </button>
         )}
       </div>
-      {sel !== null && (
-        <MoveBar ids={[...sel]} allIds={best.map((p) => p.id)} setPicked={setSel} onCancel={() => setSel(null)}
-          onMoved={() => { setSel(null); onChanged(); }}>
-          <button className="btn primary" disabled={!sel.size || busy} onClick={addToGroup}>
-            <Icon name="plus" size={16} /> Add to Best Photos group
-          </button>
-        </MoveBar>
+
+      {onlyBest && view === 'groups' && (
+        <div className="move-bar">
+          <div className="move-bar-top">
+            <strong>{plural(groups.length, 'best photo')} selected</strong>
+            <span className="muted small">{plural(rest, 'other photo')} hidden</span>
+            <button className="btn" disabled={busy} onClick={addToGroup}><Icon name="plus" size={16} /> Add to Best Photos group</button>
+            <span className="grow" />
+            <button className="btn ghost" onClick={() => setOnlyBest(false)}>Show all</button>
+          </div>
+        </div>
       )}
 
       {!shown.length && (
@@ -104,17 +144,15 @@ export function SimilarTab({ clientId, data, onChanged }) {
       {view === 'groups' && shown.length > 0 && (
         <div className="events">
           {shown.map((g) => (
-            <SimilarGroup key={g.group_id} members={g.members} busy={busy} onChoose={choose}
+            <SimilarGroup key={g.group_id} members={g.members} onlyBest={onlyBest} busy={busy}
+              onChoose={(body) => choose(g, body)}
               onOpen={(index) => setOpen({ photos: g.members, index })} />
           ))}
         </div>
       )}
       {view === 'best' && shown.length > 0 && (
         <div className="photo-grid">
-          {shown.map((p, i) => (
-            <Thumb key={p.id} id={p.id} name={p.name} selected={sel ? sel.has(p.id) : undefined}
-              onClick={() => (sel ? toggle(p.id) : setOpen({ photos: shown, index: i }))} />
-          ))}
+          {shown.map((p, i) => <Thumb key={p.id} id={p.id} name={p.name} onClick={() => setOpen({ photos: shown, index: i })} />)}
         </div>
       )}
 
@@ -128,32 +166,32 @@ export function SimilarTab({ clientId, data, onChanged }) {
   );
 }
 
-function SimilarGroup({ members, busy, onChoose, onOpen }) {
-  const [first] = members; // the server puts the best photo first
+function SimilarGroup({ members, onlyBest, busy, onChoose, onOpen }) {
+  const best = members.find((m) => m.best) || members[0];
   return (
     <section className="event-row">
       <div className="event-head">
         <b>{plural(members.length, 'similar photo')}</b>
-        {first.taken_at && <span className="muted">{fmtDate(first.taken_at)}</span>}
-        {first.picked_best && (
+        {members[0].taken_at && <span className="muted">{fmtDate(members[0].taken_at)}</span>}
+        {best.picked_best && (
           <button className="btn small-btn" disabled={busy} title="Forget your choice and use the highest score"
-            onClick={() => onChoose({ id: first.id, auto: true })}>Use score instead</button>
+            onClick={() => onChoose({ id: best.id, auto: true })}>Use score instead</button>
         )}
       </div>
       <div className="review-grid">
-        {members.map((p, i) => (
-          <figure key={p.id} className={`review-card ${i === 0 ? 'picked' : ''}`}>
+        {members.map((p, i) => ((onlyBest && !p.best) ? null : (
+          <figure key={p.id} className={`review-card ${p.best ? 'picked' : ''}`}>
             <Thumb id={p.id} name={p.name} onClick={() => onOpen(i)} />
             <figcaption>
               <span className="muted small" title="Sharpness 60, open eyes 25, exposure 15">
                 {p.best_score === null ? 'No score' : `Score ${Math.round(p.best_score)}`}{p.picked_best ? ' · your choice' : ''}
               </span>
-              {i === 0
+              {p.best
                 ? <span className="badge green">Best photo</span>
                 : <button className="btn small-btn" disabled={busy} onClick={() => onChoose({ id: p.id })}>Make best</button>}
             </figcaption>
           </figure>
-        ))}
+        )))}
       </div>
     </section>
   );

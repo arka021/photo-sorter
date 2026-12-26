@@ -2,6 +2,23 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased] - Similar tab and Backup
+
+### Changed
+
+- **Similar tab:** photos stay in capture-time order. Choosing the best photo only moves the "Best photo" badge;
+  no photo or group changes place and the page keeps its scroll position.
+- **Select all best photos** now shows only the best photo of each group (the others are hidden), with
+  **Show all** to bring them back and **Add to Best Photos group**.
+
+### Added
+
+- **Move the rest to Backup** on the Similar tab: after confirming the count, every photo that is not the best of
+  its group is moved (never deleted) to `backup/similar/`, RAW companions with it.
+- **Backup tab** with a **Similar** folder, group by group, and **Restore**: the file goes back to its original
+  path and the photo comes back into the app with the same id, faces, folder, similar group, album places and
+  guest matches (all kept in `similar_backups`).
+
 ## [1.1.2] - 2026-12-26
 
 ### Changed

@@ -8,6 +8,7 @@ import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
 import { AlbumsTab } from './Albums.jsx';
 import { blurParam, ReviewTab, UncheckedNotice, useReview } from './Review.jsx';
+import { BackupTab } from './Backup.jsx';
 import { SimilarTab, useSimilar } from './Similar.jsx';
 
 export default function ClientPage() {
@@ -64,7 +65,7 @@ export default function ClientPage() {
   return (
     <Loader state={client}>
       {(c) => {
-        const imported = c.photos + c.backups + c.review_backups;
+        const imported = c.photos + c.backups + c.review_backups + c.similar_backups;
         const tabs = [
           ['events', 'Events', c.events.length],
           ['people', 'People', c.people],
@@ -72,6 +73,7 @@ export default function ClientPage() {
           ['similar', 'Similar', similar.state.data?.groups.length],
           ['blurry', 'Blurry', review.lists?.blurry.found.length],
           ['albums', 'Albums', c.albums],
+          ['backup', 'Backup', c.similar_backups],
         ];
         return (
           <>
@@ -82,6 +84,7 @@ export default function ClientPage() {
                 <p className="sub">
                   {fmtNum(imported)} photos imported, {fmtNum(c.photos)} kept, {plural(c.backups, 'duplicate')} in backup
                   {c.review_backups > 0 && `, ${fmtNum(c.review_backups)} moved from Review`}
+                  {c.similar_backups > 0 && `, ${fmtNum(c.similar_backups)} in Backup › Similar`}
                 </p>
               </div>
               <div className="head-actions">
@@ -120,9 +123,10 @@ export default function ClientPage() {
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
             {tab === 'similar' && (
               <Loader state={similar.state}>
-                {(data) => <SimilarTab key={id} clientId={id} data={data} onChanged={similar.reload} />}
+                {(data) => <SimilarTab key={id} clientId={id} data={data} onChanged={similar.reload} onMovedToBackup={reload} />}
               </Loader>
             )}
+            {tab === 'backup' && <BackupTab key={id} clientId={c.id} onChanged={() => { reload(); similar.reload(); }} />}
             {tab === 'albums' && (
               <AlbumsTab key={id} client={c} refresh={`${finished}-${collected}`} onCollect={collectBest} collecting={collecting} onChanged={reload} />
             )}

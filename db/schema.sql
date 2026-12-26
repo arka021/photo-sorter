@@ -213,3 +213,22 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_auto TEXT;            -- the 
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_confidence REAL;      -- how sure, 0..1 (main folder)
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS clip_embedding REAL[];       -- CLIP picture vector, re-sorting is instant
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS clip_model TEXT;             -- which model made it
+
+-- ---------- Backup > Similar: photos that were not the best of their similar group ----------
+-- "Move the rest to Backup" moves the file (and its RAW companions) to backup/similar/ and keeps
+-- everything needed to put it back: the photo row, its faces, companions, album places, Best
+-- Photos group place and guest matches (snapshot). Restore moves the file back to original_path.
+CREATE TABLE IF NOT EXISTS similar_backups (
+    id            SERIAL PRIMARY KEY,
+    client_id     INT REFERENCES clients(id) ON DELETE CASCADE,
+    photo_id      INT NOT NULL,              -- the id it had, and gets back on restore
+    group_id      INT,                       -- its similar group
+    original_path TEXT NOT NULL,
+    backup_path   TEXT NOT NULL,
+    file_size     BIGINT,
+    taken_at      TIMESTAMP,
+    companions    JSONB NOT NULL DEFAULT '[]', -- [{ "original": ..., "backup": ... }] RAW files moved with it
+    snapshot      JSONB NOT NULL,
+    moved_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_similar_backups_client ON similar_backups (client_id, group_id);

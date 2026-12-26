@@ -812,3 +812,7 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 
 /* push the following buttons to the right */
 .review-bar .grow, .modal-actions .grow, .move-bar-top .grow { flex: 1; }
+
+/* Backup tab */
+.backup-thumb { aspect-ratio: 1; cursor: default; }
+.backup-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
