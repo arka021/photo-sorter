@@ -232,3 +232,21 @@ CREATE TABLE IF NOT EXISTS similar_backups (
     moved_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_similar_backups_client ON similar_backups (client_id, group_id);
+
+-- Duplicates and Review (blurry / eyes) moves keep the photo like Backup > Similar does: the id it
+-- had and a snapshot of its row, faces, album places, ..., so Restore brings it back with the same
+-- person numbers. Rows moved before this have no snapshot and cannot be restored by the app.
+ALTER TABLE duplicate_backups ADD COLUMN IF NOT EXISTS photo_id INT;
+ALTER TABLE duplicate_backups ADD COLUMN IF NOT EXISTS snapshot JSONB;
+ALTER TABLE review_backups ADD COLUMN IF NOT EXISTS photo_id INT;
+ALTER TABLE review_backups ADD COLUMN IF NOT EXISTS snapshot JSONB;
+
+-- People whose faces are only on photos in a backup. They are hidden (no face row), but their
+-- number and name are kept: cleanups must not delete the name, regrouping must not reuse the number.
+CREATE OR REPLACE VIEW backed_up_clusters AS
+SELECT DISTINCT (f->>'person_cluster')::int AS cluster
+FROM (SELECT snapshot FROM similar_backups
+      UNION ALL SELECT snapshot FROM duplicate_backups WHERE snapshot IS NOT NULL
+      UNION ALL SELECT snapshot FROM review_backups WHERE snapshot IS NOT NULL) s,
+     jsonb_array_elements(coalesce(s.snapshot->'faces', '[]')) f
+WHERE f->>'person_cluster' IS NOT NULL;

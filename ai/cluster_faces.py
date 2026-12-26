@@ -120,10 +120,19 @@ def main():
                 "SELECT f.id, f.photo_id, f.embedding, coalesce(f.score, 1), f.bbox[3] * f.bbox[4] "
                 "FROM faces f JOIN photos p ON p.id = f.photo_id WHERE f.embedding IS NOT NULL"
             )
+            # people whose photos are all in a backup (Similar, Duplicates, Review) keep their number
+            # and name, so Restore brings them back: new numbers start after theirs
+            cur.execute("SELECT to_regclass('backed_up_clusters') IS NOT NULL")
+            backups = cur.fetchone()[0]
+            backed_up_max = 0
+            if backups:
+                cur.execute("SELECT coalesce(max(cluster), 0) FROM backed_up_clusters")
+                backed_up_max = cur.fetchone()[0]
+
             if client_id is None:
                 cur.execute(sql + " ORDER BY f.id")
                 rows = cur.fetchall()
-                first = 0
+                first = backed_up_max
             else:
                 cur.execute(sql + " AND p.client_id = %s ORDER BY f.id", (client_id,))
                 rows = cur.fetchall()
@@ -136,9 +145,10 @@ def main():
                 cur.execute(
                     "DELETE FROM people WHERE cluster NOT IN "
                     "(SELECT DISTINCT person_cluster FROM faces WHERE person_cluster IS NOT NULL)"
+                    + (" AND cluster NOT IN (SELECT cluster FROM backed_up_clusters)" if backups else "")
                 )
                 cur.execute("SELECT coalesce(max(person_cluster), 0) FROM faces")
-                first = cur.fetchone()[0]
+                first = max(cur.fetchone()[0], backed_up_max)
             print(f"Grouping {len(rows)} faces")
             if not rows:
                 print("Found 0 people")

@@ -73,7 +73,7 @@ export default function ClientPage() {
           ['similar', 'Similar', similar.state.data?.groups.length],
           ['blurry', 'Blurry', review.lists?.blurry.found.length],
           ['albums', 'Albums', c.albums],
-          ['backup', 'Backup', c.similar_backups],
+          ['backup', 'Backup', c.similar_backups + c.backups + c.review_backups],
         ];
         const tabsBar = (
           <div className="tabs" role="tablist">

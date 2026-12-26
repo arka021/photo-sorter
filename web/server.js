@@ -249,7 +249,8 @@ app.delete('/api/clients/:id', wrap(async (req, res) => {
     await conn.query('DELETE FROM photos WHERE client_id = $1', [id]); // faces + duplicates cascade
     await conn.query('DELETE FROM events WHERE client_id = $1', [id]);
     await conn.query('DELETE FROM clients WHERE id = $1', [id]); // duplicate_backups cascade
-    await conn.query('DELETE FROM people WHERE cluster NOT IN (SELECT DISTINCT person_cluster FROM faces WHERE person_cluster IS NOT NULL)');
+    await conn.query(`DELETE FROM people WHERE cluster NOT IN (SELECT DISTINCT person_cluster FROM faces WHERE person_cluster IS NOT NULL)
+                      AND cluster NOT IN (SELECT cluster FROM backed_up_clusters)`); // names of people only in a backup stay
     await conn.query('COMMIT');
   } catch (e) {
     await conn.query('ROLLBACK');
@@ -606,26 +607,24 @@ app.post('/api/duplicates/:group/resolve', wrap(async (req, res) => {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   let moved = 0;
   const skipped = [];
+  const gone = []; // moved photos, for their links in sorted/
   for (const m of members) {
     if (keepIds.includes(m.id)) continue;
-    if (fs.existsSync(m.path)) {
-      const dest = path.join(BACKUP_DIR, `${m.id}_${path.basename(m.path)}`);
-      try {
-        moveFile(m.path, dest);
-      } catch (e) {
-        skipped.push(`${path.basename(m.path)}: ${e.message}`);
-        continue;
-      }
-      await pool.query(
-        'INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size) VALUES ($1, $2, $3, $4)',
-        [m.client_id, m.path, dest, m.file_size],
-      );
-      moved++;
+    if (!fs.existsSync(m.path)) { // nothing to move: the photo only leaves the app (as before)
+      await pool.query('DELETE FROM photos WHERE id = $1', [m.id]);
+      continue;
     }
-    if (m.preview_path) fs.rmSync(m.preview_path, { force: true });
-    if (m.work_path) fs.rmSync(m.work_path, { force: true });
-    await pool.query('DELETE FROM photos WHERE id = $1', [m.id]); // its duplicates row cascades
+    const dest = path.join(BACKUP_DIR, `${m.id}_${path.basename(m.path)}`);
+    // the photo row, faces, ... are kept in duplicate_backups.snapshot (Restore on the Backup tab).
+    // Its preview stays on disk for the Backup tab.
+    const err = await backupOne(pool, m, dest, (conn, snap) => conn.query(
+      'INSERT INTO duplicate_backups (client_id, original_path, backup_path, file_size, photo_id, snapshot) VALUES ($1, $2, $3, $4, $5, $6)',
+      [m.client_id, m.path, dest, m.file_size, m.id, snap]));
+    if (err) { skipped.push(`${path.basename(m.path)}: ${err}`); continue; }
+    gone.push({ id: m.id, path: m.path, client_id: m.client_id, backup: dest });
+    moved++;
   }
+  await removeLinksOf(pool, gone);
   if (!skipped.length) await pool.query('DELETE FROM duplicates WHERE group_id = $1', [group]);
   res.json({ ok: !skipped.length, moved, skipped, error: skipped.length ? `Could not move: ${skipped.join('; ')}` : undefined });
 }));
@@ -939,6 +938,7 @@ app.post('/api/review/move', wrap(async (req, res) => {
   fs.mkdirSync(REVIEW_BACKUP_DIR, { recursive: true });
   const moved = [];
   const skipped = [];
+  const gone = [];
   for (const p of photos) {
     const name = path.basename(p.path);
     const dest = path.join(REVIEW_BACKUP_DIR, `${p.id}_${name}`);
@@ -949,8 +949,8 @@ app.post('/api/review/move', wrap(async (req, res) => {
       if (fs.existsSync(dest)) throw new Error('a file with this name is already in review_backup');
       await conn.query('BEGIN');
       await conn.query(
-        'INSERT INTO review_backups (client_id, original_path, backup_path, file_size, reason) VALUES ($1, $2, $3, $4, $5)',
-        [p.client_id, p.path, dest, p.file_size, tab],
+        'INSERT INTO review_backups (client_id, original_path, backup_path, file_size, reason, photo_id, snapshot) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [p.client_id, p.path, dest, p.file_size, tab, p.id, await photoSnapshot(conn, p.id)],
       );
       await conn.query('DELETE FROM photos WHERE id = $1', [p.id]); // only the database row; faces cascade
       moveFile(p.path, dest);
@@ -959,14 +959,15 @@ app.post('/api/review/move', wrap(async (req, res) => {
     } catch (e) {
       await conn.query('ROLLBACK').catch(() => {});
       if (fileMoved) moveFile(dest, p.path); // the database did not save it: put the photo back
-      skipped.push(`${name}: ${e.message}`);
+      skipped.push(`${name}: ${moveError(e)}`);
       continue;
     } finally {
       conn.release();
     }
     moved.push(p.id);
-    if (p.preview_path) fs.rmSync(p.preview_path, { force: true });
+    gone.push({ id: p.id, path: p.path, client_id: p.client_id, backup: dest }); // its preview stays for the Backup tab
   }
+  await removeLinksOf(pool, gone);
   res.json({ ok: !skipped.length, moved, skipped });
 }));
 
@@ -1129,22 +1130,103 @@ app.post('/api/similar/accept', wrap(async (req, res) => {
   res.json({ ok: true, accepted: ids.length });
 }));
 
-// hard links of these photos in sorted/<client>/ (organize_photos.py: <id>_<name>). Removing a
-// link never removes a photo: the file itself is in backup/similar/. Copies (nlink 1) are left.
-function removeSortedLinks(clientName, photos) {
-  const dir = clientName ? sortedDirOf(clientName) : null;
-  if (!dir || !insideSorted(dir) || !fs.existsSync(dir)) return;
-  const names = new Set(photos.map((p) => `${p.id}_${path.basename(p.path)}`));
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const f = path.join(d, e.name);
-      if (e.isDirectory()) walk(f);
-      else if (names.has(e.name)) {
-        try { if (fs.statSync(f).nlink > 1) fs.unlinkSync(f); } catch { /* leave it */ }
+// The links (or copies) of moved photos in sorted/<client>/ (organize_photos.py: <id>_<name>), so
+// a person whose photos all moved has no folder left there either. Removing a link never removes a
+// photo: the file itself is in the backup. A copy is removed only when it has the size of the moved
+// file. Folders left empty (people/person_65, ...) are removed too. photos: [{ id, path, client_id, backup }]
+async function removeLinksOf(pool, photos) {
+  if (!photos.length) return;
+  const names = new Map((await pool.query('SELECT id, name FROM clients WHERE id = ANY($1::int[])',
+    [[...new Set(photos.map((p) => p.client_id))]])).rows.map((c) => [c.id, c.name]));
+  for (const [clientId, name] of names) {
+    const dir = sortedDirOf(name);
+    if (!dir || !insideSorted(dir) || !fs.existsSync(dir)) continue;
+    const files = new Map(photos.filter((p) => p.client_id === clientId)
+      .map((p) => [`${p.id}_${path.basename(p.path.replace(/\\/g, '/'))}`, p.backup]));
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const f = path.join(d, e.name);
+        if (e.isDirectory()) {
+          walk(f);
+          try { if (!fs.readdirSync(f).length) fs.rmdirSync(f); } catch { /* leave it */ }
+        } else if (files.has(e.name)) {
+          try {
+            const st = fs.statSync(f);
+            const backup = files.get(e.name);
+            if (st.nlink > 1 || (backup && fs.existsSync(backup) && fs.statSync(backup).size === st.size)) fs.unlinkSync(f);
+          } catch { /* leave it */ }
+        }
       }
-    }
-  };
-  walk(dir);
+    };
+    walk(dir);
+  }
+}
+
+// Move one photo to a backup folder: save its backup row (insert(conn, snapshot)), take it out of
+// the app (faces, ... cascade; kept in the snapshot), move the file. All or nothing: on failure the
+// file is put back and the error is returned.
+async function backupOne(pool, photo, dest, insert) {
+  const conn = await pool.connect();
+  let fileMoved = false;
+  try {
+    if (fs.existsSync(dest)) throw new Error('a file with this name is already in the backup folder');
+    await conn.query('BEGIN');
+    await insert(conn, await photoSnapshot(conn, photo.id));
+    await conn.query('DELETE FROM photos WHERE id = $1', [photo.id]);
+    moveFile(photo.path, dest);
+    fileMoved = true;
+    await conn.query('COMMIT');
+    return null;
+  } catch (e) {
+    await conn.query('ROLLBACK').catch(() => {});
+    if (fileMoved) moveFile(dest, photo.path);
+    return moveError(e);
+  } finally {
+    conn.release();
+  }
+}
+
+const moveError = (e) => ({ EBUSY: 'the file is open in another program', EPERM: 'Windows refused access to the file (open or read-only?)',
+  EACCES: 'no permission to move the file', ENOSPC: 'the disk is full', EXDEV: 'could not copy to the backup drive' }[e.code] || e.message);
+
+// A photo with everything that points to it, as it is now: the backup tables keep it so Restore
+// can put it back with the same id and the same faces, so the same person numbers and names.
+async function photoSnapshot(conn, id) {
+  const guests = await hasGuestMatches(conn);
+  return (await conn.query(`SELECT jsonb_build_object(
+    'photo', (SELECT to_jsonb(p) FROM photos p WHERE p.id = $1),
+    'faces', (SELECT coalesce(jsonb_agg(to_jsonb(f)), '[]') FROM faces f WHERE f.photo_id = $1),
+    'companions', (SELECT coalesce(jsonb_agg(to_jsonb(c)), '[]') FROM photo_companions c WHERE c.photo_id = $1),
+    'album_photos', (SELECT coalesce(jsonb_agg(to_jsonb(a)), '[]') FROM album_photos a WHERE a.photo_id = $1),
+    'album_covers', (SELECT coalesce(jsonb_agg(a.id), '[]') FROM albums a WHERE a.cover_photo_id = $1),
+    'best_group_photos', (SELECT coalesce(jsonb_agg(to_jsonb(b)), '[]') FROM best_group_photos b WHERE b.photo_id = $1),
+    'duplicates', (SELECT coalesce(jsonb_agg(to_jsonb(d)), '[]') FROM duplicates d WHERE d.photo_id = $1)
+    ${guests ? ", 'guest_matches', (SELECT coalesce(jsonb_agg(to_jsonb(g)), '[]') FROM guest_matches g WHERE g.photo_id = $1)" : ''}
+  ) AS s`, [id])).rows[0].s;
+}
+
+// put a snapshot back (photoSnapshot): same id, faces (person numbers), album places, ...
+async function restoreSnapshot(conn, snap, { duplicates = true, photo: photoChanges = {} } = {}) {
+  const photo = { ...snap.photo, ...photoChanges };
+  if (photo.event_id && !(await conn.query('SELECT 1 FROM events WHERE id = $1', [photo.event_id])).rowCount) {
+    photo.event_id = null; // its folder was removed meanwhile
+  }
+  await conn.query('INSERT INTO photos SELECT * FROM jsonb_populate_record(NULL::photos, $1::jsonb)', [JSON.stringify(photo)]);
+  await conn.query('INSERT INTO faces SELECT * FROM jsonb_populate_recordset(NULL::faces, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.faces || [])]);
+  await conn.query('INSERT INTO photo_companions SELECT * FROM jsonb_populate_recordset(NULL::photo_companions, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.companions || [])]);
+  await conn.query(`INSERT INTO album_photos SELECT * FROM jsonb_populate_recordset(NULL::album_photos, $1::jsonb) x
+    WHERE EXISTS (SELECT 1 FROM albums a WHERE a.id = x.album_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.album_photos || [])]);
+  await conn.query('UPDATE albums SET cover_photo_id = $1 WHERE id = ANY($2::int[]) AND cover_photo_id IS NULL', [photo.id, snap.album_covers || []]);
+  await conn.query(`INSERT INTO best_group_photos SELECT * FROM jsonb_populate_recordset(NULL::best_group_photos, $1::jsonb) x
+    WHERE EXISTS (SELECT 1 FROM best_groups g WHERE g.client_id = x.client_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.best_group_photos || [])]);
+  if (duplicates) {
+    await conn.query('INSERT INTO duplicates SELECT * FROM jsonb_populate_recordset(NULL::duplicates, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.duplicates || [])]);
+  }
+  if (snap.guest_matches?.length && await hasGuestMatches(conn)) {
+    await conn.query(`INSERT INTO guest_matches SELECT * FROM jsonb_populate_recordset(NULL::guest_matches, $1::jsonb) x
+      WHERE EXISTS (SELECT 1 FROM guest_visitors g WHERE g.id = x.guest_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.guest_matches)]);
+  }
+  return photo;
 }
 
 const hasGuestMatches = async (conn) => (await conn.query("SELECT to_regclass('guest_matches') IS NOT NULL AS ok")).rows[0].ok;
@@ -1172,7 +1254,6 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
   }
 
   fs.mkdirSync(SIMILAR_BACKUP_DIR, { recursive: true });
-  const guests = await hasGuestMatches(pool);
   const moved = [];
   const skipped = [];
   for (const m of rest) {
@@ -1194,16 +1275,8 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
       await conn.query('BEGIN');
       await conn.query(`
         INSERT INTO similar_backups (client_id, photo_id, group_id, original_path, backup_path, file_size, taken_at, companions, snapshot)
-        SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb, jsonb_build_object(
-          'photo', (SELECT to_jsonb(p) FROM photos p WHERE p.id = $2),
-          'faces', (SELECT coalesce(jsonb_agg(to_jsonb(f)), '[]') FROM faces f WHERE f.photo_id = $2),
-          'companions', (SELECT coalesce(jsonb_agg(to_jsonb(c)), '[]') FROM photo_companions c WHERE c.photo_id = $2),
-          'album_photos', (SELECT coalesce(jsonb_agg(to_jsonb(a)), '[]') FROM album_photos a WHERE a.photo_id = $2),
-          'album_covers', (SELECT coalesce(jsonb_agg(a.id), '[]') FROM albums a WHERE a.cover_photo_id = $2),
-          'best_group_photos', (SELECT coalesce(jsonb_agg(to_jsonb(b)), '[]') FROM best_group_photos b WHERE b.photo_id = $2),
-          'duplicates', (SELECT coalesce(jsonb_agg(to_jsonb(d)), '[]') FROM duplicates d WHERE d.photo_id = $2)
-          ${guests ? ", 'guest_matches', (SELECT coalesce(jsonb_agg(to_jsonb(g)), '[]') FROM guest_matches g WHERE g.photo_id = $2)" : ''}
-        )`, [clientId, photo.id, photo.similar_group, photo.path, dest, photo.file_size, photo.taken_at, JSON.stringify(companions)]);
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`, [clientId, photo.id, photo.similar_group, photo.path, dest, photo.file_size,
+        photo.taken_at, JSON.stringify(companions), await photoSnapshot(conn, photo.id)]);
       await conn.query('DELETE FROM photos WHERE id = $1', [photo.id]); // faces, companions, ... cascade (kept in the snapshot)
       moveFile(photo.path, dest);
       done.push([photo.path, dest]);
@@ -1212,47 +1285,73 @@ app.post('/api/similar/backup', wrap(async (req, res) => {
         done.push([c.original, c.backup]);
       }
       await conn.query('COMMIT');
-      moved.push({ id: photo.id, path: photo.path });
+      moved.push({ id: photo.id, path: photo.path, client_id: clientId, backup: dest });
     } catch (e) {
       await conn.query('ROLLBACK').catch(() => {});
       for (const [from, to] of done.reverse()) moveFile(to, from); // put the files back
-      const reason = { EBUSY: 'the file is open in another program', EPERM: 'Windows refused access to the file (open or read-only?)',
-        EACCES: 'no permission to move the file', ENOSPC: 'the disk is full', EXDEV: 'could not copy to the backup drive' }[e.code] || e.message;
-      skipped.push({ id: photo.id, name: path.basename(photo.path), path: photo.path, reason });
+      skipped.push({ id: photo.id, name: path.basename(photo.path), path: photo.path, reason: moveError(e) });
     } finally {
       conn.release();
     }
   }
-  removeSortedLinks(client.name, moved);
+  await removeLinksOf(pool, moved);
   const backup = (await pool.query('SELECT count(*)::int AS n FROM similar_backups WHERE client_id = $1', [clientId])).rows[0].n;
   res.json({ ok: !skipped.length, planned: rest.length, moved: moved.length, skipped, backup });
 }));
 
-// Backup tab: { similar: [{ group_id, items: [...] }] }, groups and photos in capture-time order
+// The three backup folders. Each keeps the photo's snapshot (photoSnapshot) for Restore; rows moved
+// before snapshots existed (duplicates, review) have none: their file is there, Restore is not.
+const BACKUPS = {
+  similar: { table: 'similar_backups', dir: SIMILAR_BACKUP_DIR },
+  duplicates: { table: 'duplicate_backups', dir: BACKUP_DIR },
+  review: { table: 'review_backups', dir: REVIEW_BACKUP_DIR },
+};
+const backupKind = (kind) => {
+  if (!Object.hasOwn(BACKUPS, kind)) throw new HttpError(404, 'Unknown backup folder');
+  return BACKUPS[kind];
+};
+
+// Backup tab: { similar: [{ group_id, items }], duplicates: [items], review: [items], folders }
+// similar is group by group; everything in capture-time order
 app.get('/api/clients/:id/backups', wrap(async (req, res) => {
-  const { rows } = await (await db()).query(`
+  const pool = await db();
+  const clientId = int(req.params.id);
+  const { rows } = await pool.query(`
     SELECT id, photo_id, group_id, original_path, backup_path, file_size, taken_at, moved_at,
-           jsonb_array_length(companions) AS companions
+           jsonb_array_length(companions) AS companions, true AS restorable
     FROM similar_backups WHERE client_id = $1
-    ORDER BY taken_at NULLS LAST, id`, [int(req.params.id)]);
+    ORDER BY taken_at NULLS LAST, id`, [clientId]);
   const groups = new Map();
   for (const r of rows) {
     const key = r.group_id ?? `single-${r.id}`;
     if (!groups.has(key)) groups.set(key, { group_id: r.group_id, items: [] });
     groups.get(key).items.push({ ...r, name: path.basename(r.original_path), exists: fs.existsSync(r.backup_path) });
   }
-  res.json({ folder: SIMILAR_BACKUP_DIR, similar: [...groups.values()] });
+  const others = async (table, extra = '') => (await pool.query(`
+    SELECT id, photo_id, original_path, backup_path, file_size, moved_at, (snapshot->'photo'->>'taken_at')::timestamp AS taken_at,
+           0 AS companions, snapshot IS NOT NULL AS restorable ${extra}
+    FROM ${table} WHERE client_id = $1 ORDER BY taken_at NULLS LAST, id`, [clientId])).rows
+    .map((r) => ({ ...r, name: path.basename(r.original_path), exists: fs.existsSync(r.backup_path) }));
+  res.json({
+    folder: SIMILAR_BACKUP_DIR,
+    folders: Object.fromEntries(Object.entries(BACKUPS).map(([k, v]) => [k, v.dir])),
+    similar: [...groups.values()],
+    duplicates: await others('duplicate_backups'),
+    review: await others('review_backups', ', reason'),
+  });
 }));
 
-app.post('/api/backups/similar/reveal', wrap(async (_req, res) => {
-  fs.mkdirSync(SIMILAR_BACKUP_DIR, { recursive: true });
-  reveal(SIMILAR_BACKUP_DIR);
+app.post('/api/backups/:kind/reveal', wrap(async (req, res) => {
+  const { dir } = backupKind(req.params.kind);
+  fs.mkdirSync(dir, { recursive: true });
+  reveal(dir);
   res.json({ ok: true });
 }));
 
 // the preview the photo had (kept on disk when it was moved)
-app.get('/api/backups/similar/:id/preview', wrap(async (req, res) => {
-  const { rows } = await (await db()).query("SELECT snapshot->'photo'->>'preview_path' AS file FROM similar_backups WHERE id = $1", [int(req.params.id)]);
+app.get('/api/backups/:kind/:id/preview', wrap(async (req, res) => {
+  const { table } = backupKind(req.params.kind);
+  const { rows } = await (await db()).query(`SELECT snapshot->'photo'->>'preview_path' AS file FROM ${table} WHERE id = $1`, [int(req.params.id)]);
   const file = rows[0]?.file;
   if (!file || !fs.existsSync(file)) return res.status(404).end();
   res.set('Cache-Control', 'private, max-age=3600');
@@ -1260,42 +1359,36 @@ app.get('/api/backups/similar/:id/preview', wrap(async (req, res) => {
 }));
 
 // Restore: the file (and RAW companions) go back to their original place, and the photo comes
-// back into the app with the same id, its faces, folder, similar group, album places, ...
-app.post('/api/backups/similar/:id/restore', wrap(async (req, res) => {
+// back into the app with the same id, its faces (so the same person number and name), folder,
+// similar group, album places, ...
+app.post('/api/backups/:kind/:id/restore', wrap(async (req, res) => {
+  const kind = req.params.kind;
+  const { table, dir } = backupKind(kind);
   const pool = await db();
-  const b = (await pool.query('SELECT * FROM similar_backups WHERE id = $1', [int(req.params.id)])).rows[0];
+  const b = (await pool.query(`SELECT * FROM ${table} WHERE id = $1`, [int(req.params.id)])).rows[0];
   if (!b) throw new HttpError(404, 'This photo was already restored');
+  if (!b.snapshot) {
+    throw new HttpError(409, `This photo was moved before Restore existed for this folder. The file is at ${b.backup_path}; import it again to bring it back.`);
+  }
   if (job.running && (job.clientId === null || job.clientId === b.client_id)) {
     throw new HttpError(409, `Wait for "${job.title}" to finish first`);
   }
-  const files = [[b.backup_path, b.original_path], ...b.companions.map((c) => [c.backup, c.original])];
-  if (!fs.existsSync(b.backup_path)) throw new HttpError(404, `The file is no longer in backup/similar: ${b.backup_path}`);
+  const files = [[b.backup_path, b.original_path], ...(b.companions || []).map((c) => [c.backup, c.original])];
+  if (!fs.existsSync(b.backup_path)) throw new HttpError(404, `The file is no longer in ${path.basename(dir)}: ${b.backup_path}`);
   const taken = files.find(([, to]) => fs.existsSync(to));
   if (taken) throw new HttpError(409, `There is already a file at ${taken[1]}. Move it away first.`);
   if ((await pool.query('SELECT 1 FROM photos WHERE path = $1', [b.original_path])).rowCount) {
     throw new HttpError(409, 'This photo was imported again, so it is already in the app.');
   }
-  const snap = b.snapshot;
-  const photo = { ...snap.photo, picked_best: false };
-  if (photo.event_id && !(await pool.query('SELECT 1 FROM events WHERE id = $1', [photo.event_id])).rowCount) {
-    photo.event_id = null; // its folder was removed meanwhile
-  }
   const done = [];
+  let photo;
   await transaction(async (conn) => {
-    await conn.query('INSERT INTO photos SELECT * FROM jsonb_populate_record(NULL::photos, $1::jsonb)', [JSON.stringify(photo)]);
-    await conn.query('INSERT INTO faces SELECT * FROM jsonb_populate_recordset(NULL::faces, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.faces || [])]);
-    await conn.query('INSERT INTO photo_companions SELECT * FROM jsonb_populate_recordset(NULL::photo_companions, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.companions || [])]);
-    await conn.query(`INSERT INTO album_photos SELECT * FROM jsonb_populate_recordset(NULL::album_photos, $1::jsonb) x
-      WHERE EXISTS (SELECT 1 FROM albums a WHERE a.id = x.album_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.album_photos || [])]);
-    await conn.query('UPDATE albums SET cover_photo_id = $1 WHERE id = ANY($2::int[]) AND cover_photo_id IS NULL', [photo.id, snap.album_covers || []]);
-    await conn.query(`INSERT INTO best_group_photos SELECT * FROM jsonb_populate_recordset(NULL::best_group_photos, $1::jsonb) x
-      WHERE EXISTS (SELECT 1 FROM best_groups g WHERE g.client_id = x.client_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.best_group_photos || [])]);
-    await conn.query('INSERT INTO duplicates SELECT * FROM jsonb_populate_recordset(NULL::duplicates, $1::jsonb) ON CONFLICT DO NOTHING', [JSON.stringify(snap.duplicates || [])]);
-    if (snap.guest_matches?.length && await hasGuestMatches(conn)) {
-      await conn.query(`INSERT INTO guest_matches SELECT * FROM jsonb_populate_recordset(NULL::guest_matches, $1::jsonb) x
-        WHERE EXISTS (SELECT 1 FROM guest_visitors g WHERE g.id = x.guest_id) ON CONFLICT DO NOTHING`, [JSON.stringify(snap.guest_matches)]);
-    }
-    await conn.query('DELETE FROM similar_backups WHERE id = $1', [b.id]);
+    // similar: not a chosen best photo any more; duplicates: the group was reviewed, so no group row
+    photo = await restoreSnapshot(conn, b.snapshot, {
+      duplicates: kind !== 'duplicates',
+      photo: kind === 'similar' ? { picked_best: false } : {},
+    });
+    await conn.query(`DELETE FROM ${table} WHERE id = $1`, [b.id]);
     try {
       for (const [from, to] of files) {
         if (!fs.existsSync(from)) continue; // a RAW companion that went missing
@@ -1308,8 +1401,30 @@ app.post('/api/backups/similar/:id/restore', wrap(async (req, res) => {
       throw new HttpError(500, `Could not move the file back: ${e.message}`);
     }
   });
+  await relinkPhoto(pool, photo.id).catch(() => { /* the next Export sorted folder makes it */ });
   res.json({ ok: true, photo_id: photo.id, path: b.original_path });
 }));
+
+// After Restore: the photo's links in sorted/<client>/ again (its folder and people/<name>/), as
+// organize_photos.py makes them, but only if that client was exported already.
+async function relinkPhoto(pool, id) {
+  const r = (await pool.query(`
+    SELECT p.id, p.path, c.name AS client, e.label,
+           coalesce(array_agg(DISTINCT coalesce(pe.name, 'person_' || f.person_cluster))
+             FILTER (WHERE f.person_cluster IS NOT NULL), '{}') AS people
+    FROM photos p JOIN clients c ON c.id = p.client_id LEFT JOIN events e ON e.id = p.event_id
+    LEFT JOIN faces f ON f.photo_id = p.id LEFT JOIN people pe ON pe.cluster = f.person_cluster
+    WHERE p.id = $1 GROUP BY p.id, c.name, e.label`, [id])).rows[0];
+  const clientDir = r && sortedDirOf(r.client);
+  if (!r || !insideSorted(clientDir) || !fs.existsSync(clientDir) || !fs.existsSync(r.path)) return;
+  const name = `${r.id}_${path.basename(r.path.replace(/\\/g, '/'))}`;
+  for (const dir of [folderDir(clientDir, r.label), ...r.people.map((n) => path.join(clientDir, 'people', safeName(n)))]) {
+    const dest = path.join(dir, name);
+    if (fs.existsSync(dest)) continue;
+    fs.mkdirSync(dir, { recursive: true });
+    try { fs.linkSync(r.path, dest); } catch { fs.copyFileSync(r.path, dest); } // another drive: a copy
+  }
+}
 
 // ---------- Best Photos group and albums ----------
 

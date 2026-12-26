@@ -4,6 +4,17 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased] - Similar tab and Backup
 
+### People and backups
+- A person whose photos have **all** moved to a backup (Similar, Duplicates or Blurry / eyes) is hidden from
+  People, the People count, face search and the sorted folder. A person with other photos left stays, with a
+  lower photo count. Their number and name are kept: cleanups no longer delete the name, and regrouping faces
+  (cluster_faces.py) starts new numbers after theirs, so **Restore** brings the person back unchanged.
+- Duplicates and Review moves now keep a snapshot of the photo (row, faces, album places, ...) like Backup >
+  Similar, and keep its preview. The **Backup** tab has three folders (Similar, Duplicates, Blurry / eyes), each
+  with Restore. Photos moved before this version have no snapshot and show "No Restore".
+- After any move, the photo's links in sorted/<client>/ are removed and empty folders (people/<name>) deleted;
+  Restore puts the links back.
+
 ### Changed
 
 - **Similar tab:** photos stay in capture-time order. Choosing the best photo only moves the "Best photo" badge;
