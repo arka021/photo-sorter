@@ -840,4 +840,8 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .review-card.suggested { border-style: dashed; background: transparent; }
 .event-row.similar-open .event-head b { color: var(--amber); }
 .keep-warn { margin: 12px 0; display: grid; gap: 6px; }
-.file-reasons { margin: 4px 0; padding-left: 20px; max-height: 180px; overflow: auto; font-size: 13.5px; }
+.file-reasons { margin: 4px 0; padding-left: 20px; max-height: 240px; overflow: auto; font-size: 13.5px; }
+.file-reasons li { color: var(--ink); margin-bottom: 4px; }
+.file-reasons .file-name { font-weight: 600; color: var(--ink); }
+.file-reasons .file-why { color: var(--ink-2); }
+.file-reasons .file-path { display: block; color: var(--ink-2); font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; user-select: all; }

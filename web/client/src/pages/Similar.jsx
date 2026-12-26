@@ -329,12 +329,16 @@ function SimilarGroup({ members, onlyBest, busy, onChoose, onOpen }) {
   );
 }
 
-// a list of files with the reason each one cannot move
+// a list of files with the reason each one cannot move: name, reason, and the full path on its own line
 function FileList({ files }) {
   return (
     <ul className="file-reasons">
-      {files.slice(0, 30).map((f) => <li key={f.id}><b>{f.name}</b> <span className="muted">— {f.reason}</span></li>)}
-      {files.length > 30 && <li className="muted">… and {fmtNum(files.length - 30)} more</li>}
+      {files.map((f) => (
+        <li key={f.id}>
+          <span className="file-name">{f.name || '(no name)'}</span> <span className="file-why">— {f.reason}</span>
+          <span className="file-path">{f.path || '(no path recorded)'}</span>
+        </li>
+      ))}
     </ul>
   );
 }
