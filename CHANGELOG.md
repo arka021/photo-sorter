@@ -10,6 +10,9 @@ Versions follow [Semantic Versioning](https://semver.org).
 - A name typed in the app is never overwritten. A second guest for the same person goes to the review.
 - Guests without a match are tried again at every import.
 - **Undo link**, **Same person as...** (merge two people) and deleting a guest's data.
+- People shows the phone number of a linked guest, and has a **search box**: name, phone number (whole or the last 3 or
+  more digits) or "Person 12". The page also shows new names by itself.
+- Guests who signed up before this version wait in the review with the person who is in most of their photos.
 - People keep their number, name and guest when faces are grouped or scanned again (before, names were lost).
 - One guest per phone number and event: signing up again updates the guest.
 - Until a guest is linked, face measurements and a small face picture are kept, at most 30 days. The consent text says so.

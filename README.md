@@ -165,6 +165,9 @@ The guest's face is compared with the people of the event's client (`guest_app/l
   another face: **Guests** > **Pending review**, where you approve or reject.
 - **No match**: only the guest is saved; every import tries again ("Linking guests" in Settings does it too).
 
+Search in **People** by name, phone number (whole or the last 3 or more digits) or "Person 12".
+Guests who signed up before version 1.5 have no saved face: **Linking guests** in Settings puts them in the review.
+
 Undo a link on the Guests page or the person's page. **Same person as...** on a person's page merges two people; this
 cannot be undone. Phone numbers are only shown in this app, never by the guest app. A selfie can be a picture of somebody
 else, so look at automatic names too. Deleting a guest does not remove the data from old database backups.

@@ -367,6 +367,39 @@ func parseTime(v any) (time.Time, bool) {
 	return t, err == nil
 }
 
+var (
+	personNumber = regexp.MustCompile(`(?i)^(?:person\s*#?\s*)?(\d{1,9})$`)
+	phoneLike    = regexp.MustCompile(`^[+\d\s()./-]+$`)
+	notDigit     = regexp.MustCompile(`\D`)
+)
+
+// peopleSearch reads what was typed in the search box of People: part of a name, a phone number
+// (whole, or its last 3 or more digits) or "Person 12". Unused parts are nil. unnamed: "per...",
+// on the way to "Person 12", shows everybody without a name.
+func peopleSearch(q string) (name, phone, cluster any, unnamed bool) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil, nil, nil, false
+	}
+	name = "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	if m := personNumber.FindStringSubmatch(q); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		cluster = n
+	}
+	if phoneLike.MatchString(q) {
+		digits := notDigit.ReplaceAllString(q, "")
+		if len(digits) > 10 { // +91 98765 43210, 098765 43210
+			digits = digits[len(digits)-10:]
+		}
+		if len(digits) >= 3 {
+			phone = "%" + digits
+		}
+	}
+	return name, phone, cluster, len(q) >= 3 && strings.HasPrefix("person", strings.ToLower(q))
+}
+
+// Everybody, or those that ?q= finds. The phone number of a linked guest is only for this app: the
+// guest app never sends it.
 func (s *Server) getPeople(w http.ResponseWriter, r *http.Request) error {
 	client, err := queryInt(r, "client")
 	if err != nil {
@@ -377,8 +410,9 @@ func (s *Server) getPeople(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	name, phone, cluster, unnamed := peopleSearch(r.URL.Query().Get("q"))
 	rows, err := query(ctx, pool, `
-		SELECT x.*, c.name AS client_name, l.id AS link_id, l.status AS link_status, v.name AS guest_name FROM (
+		SELECT x.*, c.name AS client_name, l.id AS link_id, l.status AS link_status, v.name AS guest_name, trim(v.phone) AS guest_phone FROM (
 		  SELECT f.person_cluster AS cluster, pe.name,
 		         count(DISTINCT f.photo_id)::int AS photos,
 		         min(p.client_id) AS client_id,
@@ -392,10 +426,13 @@ func (s *Server) getPeople(w http.ResponseWriter, r *http.Request) error {
 		LEFT JOIN clients c ON c.id = x.client_id
 		LEFT JOIN guest_person_links l ON l.cluster = x.cluster AND l.status IN ('auto', 'approved')
 		LEFT JOIN guest_visitors v ON v.id = l.guest_id
-		ORDER BY x.photos DESC, x.cluster`, client)
+		WHERE $2::text IS NULL OR x.name ILIKE $2 OR v.name ILIKE $2 OR trim(v.phone) LIKE $3::text
+		   OR x.cluster = $4::int OR ($5::bool AND x.name IS NULL)
+		ORDER BY x.photos DESC, x.cluster`, client, name, phone, cluster, unnamed)
 	if err != nil {
 		return err
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	return ok(w, rows)
 }
 

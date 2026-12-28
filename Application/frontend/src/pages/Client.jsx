@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, deleteClient, fmtBytes, fmtDay, fmtNum, folderMain, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
-import PeopleGrid from '../components/PeopleGrid.jsx';
+import PeopleGrid, { PeopleSearch } from '../components/PeopleGrid.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
 import { AlbumsTab } from './Albums.jsx';
@@ -209,11 +209,23 @@ function EventsTab({ client, onChanged }) {
 // ---------- people ----------
 
 function PeopleTab({ clientId, refresh }) {
-  const people = useApi(`/api/people?client=${clientId}`, refresh);
+  const [q, setQ] = useState('');
+  const people = useApi(`/api/people?client=${clientId}&q=${encodeURIComponent(q)}`, refresh);
+  const { reload } = people;
+  // guests give names while this page is open: look again when you come back to it, and now and then
+  useEffect(() => {
+    const again = () => { if (!document.hidden) reload(); };
+    window.addEventListener('focus', again);
+    const timer = setInterval(again, 30000);
+    return () => { window.removeEventListener('focus', again); clearInterval(timer); };
+  }, [reload]);
   return (
-    <Loader state={people}>
-      {(list) => <PeopleGrid people={list} empty="No faces found in this client's photos." />}
-    </Loader>
+    <>
+      <PeopleSearch onSearch={setQ} />
+      <Loader state={people}>
+        {(list) => <PeopleGrid people={list} empty={q ? `Nobody found for “${q}”.` : "No faces found in this client's photos."} />}
+      </Loader>
+    </>
   );
 }
 

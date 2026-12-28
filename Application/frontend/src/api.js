@@ -30,6 +30,8 @@ export function useApi(url, refresh) {
 export const previewUrl = (id) => `/api/photos/${id}/preview`;
 export const workUrl = (id) => `/api/photos/${id}/work`; // 1600 px; photos made before work copies: 404
 export const personName = (p) => p?.name || `Person ${p?.cluster ?? p?.person_cluster}`;
+// a guest's number as people write it: 98765 43210
+export const fmtPhone = (n) => String(n || '').replace(/^(\d{5})(\d{5})$/, '$1 $2');
 export const fmtNum = (n) => Number(n || 0).toLocaleString('en-IN');
 export const plural = (n, word, many = `${word}s`) => `${fmtNum(n)} ${n === 1 ? word : many}`;
 export const fmtBytes = (b) => {

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, fmtNum, labelText, personName, plural, previewUrl, useApi } from '../api.js';
+import { api, fmtNum, fmtPhone, labelText, personName, plural, previewUrl, useApi } from '../api.js';
 import FaceCrop from '../components/FaceCrop.jsx';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
 import Modal from '../components/Modal.jsx';
-import { PersonName } from '../components/PeopleGrid.jsx';
+import { PeopleSearch, PersonName } from '../components/PeopleGrid.jsx';
 import { Lightbox, PagedPhotos } from '../components/PhotoGrid.jsx';
 
 // ---------- Search by face ----------
@@ -317,12 +317,15 @@ function MatchFolders({ list }) {
 }
 
 function KnownPeople({ onPick }) {
-  const people = useApi('/api/people');
+  const [q, setQ] = useState('');
+  const people = useApi(`/api/people?q=${encodeURIComponent(q)}`);
   return (
     <Loader state={people}>
-      {(list) => list.length > 0 && (
+      {(list) => (list.length > 0 || q) && (
         <>
           <h2 className="section-title">Or start from someone already found</h2>
+          <PeopleSearch onSearch={setQ} />
+          {list.length === 0 && <div className="empty">Nobody found for “{q}”.</div>}
           <div className="face-picks">
             {list.map((p) => (
               <button key={p.cluster} className="face-pick" onClick={() => onPick(p.cluster)} title={`${personName(p)} · ${p.client_name}`}>
@@ -377,7 +380,7 @@ export function PersonPage() {
             </div>
             {p.link_id && (
               <div className="notice">
-                Linked to the guest <b>{p.guest_name}</b> ({p.link_status === 'auto' ? 'by itself, a clear match' : 'approved by you'}).
+                Linked to the guest <b>{p.guest_name}</b>, <span className="mono">{fmtPhone(p.guest_phone)}</span> ({p.link_status === 'auto' ? 'by itself, a clear match' : 'approved by you'}).
                 {' '}<button className="btn small-btn" onClick={() => undo(p)}>Undo link</button> <Link to="/guests"><u>All guests</u></Link>
               </div>
             )}

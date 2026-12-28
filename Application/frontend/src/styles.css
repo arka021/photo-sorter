@@ -672,3 +672,8 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .guest-table .badge { margin-right: 6px; }
 .merge-find { width: 100%; margin: 10px 0 14px; }
 .merge-picks { max-height: 50vh; overflow: auto; margin-bottom: 14px; }
+
+/* People: search box, and the phone number of a linked guest */
+.people-search { width: 100%; max-width: 420px; margin-bottom: 16px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: inherit; font: inherit; }
+.people-search:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.person-phone { font-size: 13.5px; color: var(--muted); }

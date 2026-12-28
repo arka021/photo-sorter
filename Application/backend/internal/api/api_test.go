@@ -69,3 +69,25 @@ func TestReadBodyNeedsJSONType(t *testing.T) {
 		}
 	}
 }
+
+func TestPeopleSearch(t *testing.T) {
+	for _, c := range []struct {
+		q                    string
+		name, phone, cluster any
+		unnamed              bool
+	}{
+		{"  ", nil, nil, nil, false},
+		{"Riya", "%Riya%", nil, nil, false},
+		{"50%_a", `%50\%\_a%`, nil, nil, false},
+		{"PERSON 5", "%PERSON 5%", nil, 5, false},
+		{"Per", "%Per%", nil, nil, true},
+		{"12", "%12%", nil, 12, false},
+		{"249", "%249%", "%249", 249, false},
+		{"+91 98765-43210", "%+91 98765-43210%", "%9876543210", nil, false},
+	} {
+		name, phone, cluster, unnamed := peopleSearch(c.q)
+		if name != c.name || phone != c.phone || cluster != c.cluster || unnamed != c.unnamed {
+			t.Errorf("%q: got %v, %v, %v, %v", c.q, name, phone, cluster, unnamed)
+		}
+	}
+}

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, fmtDate, personName, plural, useApi } from '../api.js';
+import { api, fmtDate, fmtPhone, personName, plural, useApi } from '../api.js';
 import FaceCrop from '../components/FaceCrop.jsx';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
@@ -13,6 +13,7 @@ const WHY = {
   close: 'Two people are about as alike.',
   named: 'You named this person yourself. Your name stays, also when you approve.',
   claimed: 'Another guest is already linked to this person.',
+  old: 'Signed up before guests were linked to people. This person is in most of the photos the selfie found; the % is the best of those photos.',
   'other-face': 'This phone number was used before with another face.',
   'rejected-before': 'You rejected or undid a link of this guest before.',
 };
@@ -102,7 +103,7 @@ export default function GuestsPage() {
                         return (
                           <tr key={g.id}>
                             <td><b>{g.name}</b><div className="muted small">{plural(g.photos, 'photo')}{g.offers ? ' · wants offers' : ''}</div></td>
-                            <td className="mono">{g.phone}</td>
+                            <td className="mono">{fmtPhone(g.phone)}</td>
                             <td>{g.event_name}</td>
                             <td className="small">{fmtDate(g.created_at)}</td>
                             <td>
