@@ -108,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 		"POST /api/face-search/upload": s.postFaceSearchUpload,
 		"POST /api/face-search":        s.postFaceSearch,
 		"GET /api/guest/events":        s.getGuestEvents,
+		"POST /api/guest/events":       s.postGuestEvent,
 		"POST /api/guest/qr":           s.postGuestQR,
 
 		// import, export, pipeline

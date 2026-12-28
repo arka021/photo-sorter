@@ -8,6 +8,7 @@ import Icon from '../components/Icon.jsx';
 
 export default function GuestQRPage() {
   const status = useApi('/api/guest/events');
+  const clients = useApi('/api/clients');
   const health = useApi('/api/health'); // where the project is on this PC
   const [slug, setSlug] = useState('');
   const [qr, setQr] = useState(null); // { link, image }
@@ -52,6 +53,9 @@ export default function GuestQRPage() {
 
   const copy = () => navigator.clipboard?.writeText(qr.link).catch(() => {});
   const event = events.find((e) => e.slug === slug);
+  // one client = one event: only clients without one can get a new QR code
+  const free = (Array.isArray(clients.data) ? clients.data : []).filter((c) => !events.some((e) => e.client_id === c.id));
+  const created = (e) => { setQr(null); setSlug(e.slug); status.reload(); };
 
   return (
     <>
@@ -86,8 +90,10 @@ export default function GuestQRPage() {
         </div>
       )}
 
+      {data && free.length > 0 && <NewEvent clients={free} onCreated={created} />}
+
       {data && events.length === 0 && (
-        <div className="empty">No guest events yet (run Application\database\guest_schema.sql to create the tables and the “test” event).</div>
+        <div className="empty">No guest events yet. Make one for a client above.</div>
       )}
 
       {events.length > 0 && (
@@ -100,6 +106,9 @@ export default function GuestQRPage() {
               </select>
             </label>
             {event && <div className="muted small">{event.guests} guest{event.guests === 1 ? '' : 's'} so far</div>}
+            {event && (event.client_id
+              ? <div className="muted small">Guests only find photos of the client <b>{event.client_name}</b>.</div>
+              : <div className="form-error">This event has no client, so guests find no photos.</div>)}
             {qr && (
               <>
                 <div className="field">
@@ -131,5 +140,48 @@ export default function GuestQRPage() {
         </div>
       )}
     </>
+  );
+}
+
+// a guest event (and so a QR code) for a client that has none
+function NewEvent({ clients, onCreated }) {
+  const [clientId, setClientId] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const save = async (ev) => {
+    ev.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const made = await api('/api/guest/events', { method: 'POST', body: { clientId: Number(clientId), name } });
+      setClientId('');
+      setName('');
+      onCreated(made);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="panel guest-new" onSubmit={save}>
+      <label className="field">
+        <span>New QR code for client</span>
+        <select value={clientId} onChange={(e) => setClientId(e.target.value)}>
+          <option value="">Choose a client…</option>
+          {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+      </label>
+      <label className="field">
+        <span>Event name guests see</span>
+        <input type="text" maxLength={100} value={name} onChange={(e) => setName(e.target.value)}
+          placeholder={clients.find((c) => String(c.id) === clientId)?.name || 'e.g. Riya and Arjun'} />
+      </label>
+      <button className="btn primary" disabled={busy || !clientId}>{busy ? 'Making…' : 'Make QR code'}</button>
+      {error && <div className="form-error">{error}</div>}
+    </form>
   );
 }

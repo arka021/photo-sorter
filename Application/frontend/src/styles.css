@@ -536,6 +536,8 @@ button.chip:hover:not(:disabled) { background: var(--hover); }
 .guest-help { font-size: 14px; }
 .guest-help pre { margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); white-space: pre-wrap; }
 .guest-qr { display: flex; gap: 28px; align-items: flex-start; flex-wrap: wrap; }
+.guest-new { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; }
+.guest-new .field { flex: 1 1 220px; }
 .guest-qr-side { flex: 1; min-width: 280px; display: grid; gap: 14px; align-content: start; }
 .guest-link { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); word-break: break-all; font-size: 13px; }
 .guest-actions { display: flex; gap: 8px; flex-wrap: wrap; }

@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,8 +58,8 @@ func newDatabase(c *config.Config) (*database, error) {
 	return &database{pool: pool, schema: c.SchemaFile}, nil
 }
 
-// get returns the pool and brings the tables up to date once, on first use. Every statement in
-// schema.sql is "IF NOT EXISTS", so existing data is never touched. When it fails (e.g. the
+// get returns the pool and brings the tables up to date once, on first use: schema.sql, then
+// guest_schema.sql (the guest app's tables). Both can run any number of times, so existing data is never touched. When it fails (e.g. the
 // database is not started yet) the next call tries again.
 func (d *database) get(ctx context.Context) (*pgxpool.Pool, error) {
 	d.mu.Lock()
@@ -70,13 +71,19 @@ func (d *database) get(ctx context.Context) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	guestSQL, err := os.ReadFile(filepath.Join(filepath.Dir(d.schema), "guest_schema.sql"))
+	if err != nil {
+		return nil, err
+	}
 	conn, err := d.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Release()
-	if _, err := conn.Conn().PgConn().Exec(ctx, string(sql)).ReadAll(); err != nil {
-		return nil, err
+	for _, script := range []string{string(sql), string(guestSQL)} {
+		if _, err := conn.Conn().PgConn().Exec(ctx, script).ReadAll(); err != nil {
+			return nil, err
+		}
 	}
 	d.ready = true
 	return d.pool, nil
