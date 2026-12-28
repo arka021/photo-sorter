@@ -4,6 +4,7 @@ import { api, fmtNum, labelText, personName, plural, previewUrl, useApi } from '
 import FaceCrop from '../components/FaceCrop.jsx';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
+import Modal from '../components/Modal.jsx';
 import { PersonName } from '../components/PeopleGrid.jsx';
 import { Lightbox, PagedPhotos } from '../components/PhotoGrid.jsx';
 
@@ -343,6 +344,11 @@ export function PersonPage() {
   const { cluster } = useParams();
   const people = useApi('/api/people');
   const navigate = useNavigate();
+  const [merging, setMerging] = useState(false);
+  const undo = (p) => {
+    if (!confirm(`Undo the link with the guest "${p.guest_name}"?\n\nA name that came from the guest is removed; a name you typed stays.`)) return;
+    api(`/api/guest-links/${p.link_id}/undo`, { method: 'POST' }).then(people.reload).catch((e) => alert(e.message));
+  };
   return (
     <Loader state={people}>
       {(list) => {
@@ -356,20 +362,73 @@ export function PersonPage() {
               <div className="person-head">
                 <FaceCrop photoId={p.photo_id} bbox={p.bbox} size={84} />
                 <div>
-                  <h1><PersonName key={p.cluster} person={p} className="person-title" /></h1>
+                  <h1><PersonName key={`${p.cluster} ${p.name}`} person={p} onSaved={people.reload} className="person-title" /></h1>
                   <p className="sub">{plural(p.photos, 'photo')} · click the name to change it. The client folder's People\ uses this name.</p>
                 </div>
               </div>
               {p.photos > 0 && (
-                <button className="btn primary" onClick={() => navigate(`/search?person=${p.cluster}`)}>
-                  <Icon name="search" size={16} /> Find in all clients
-                </button>
+                <div className="head-actions">
+                  <button className="btn" onClick={() => setMerging(true)}>Same person as…</button>
+                  <button className="btn primary" onClick={() => navigate(`/search?person=${p.cluster}`)}>
+                    <Icon name="search" size={16} /> Find in all clients
+                  </button>
+                </div>
               )}
             </div>
-            <PagedPhotos query={{ person: cluster }} />
+            {p.link_id && (
+              <div className="notice">
+                Linked to the guest <b>{p.guest_name}</b> ({p.link_status === 'auto' ? 'by itself, a clear match' : 'approved by you'}).
+                {' '}<button className="btn small-btn" onClick={() => undo(p)}>Undo link</button> <Link to="/guests"><u>All guests</u></Link>
+              </div>
+            )}
+            {merging && <MergeDialog person={p} people={list} onClose={() => setMerging(false)}
+              onMerged={(into) => { setMerging(false); people.reload(); navigate(`/person/${into}`, { replace: true }); }} />}
+            <PagedPhotos key={cluster} query={{ person: cluster }} />
           </>
         );
       }}
     </Loader>
+  );
+}
+
+// two groups that are one person: pick the other one, this one becomes part of it
+function MergeDialog({ person, people, onClose, onMerged }) {
+  const [find, setFind] = useState('');
+  const [busy, setBusy] = useState(false);
+  const others = people.filter((x) => x.client_id === person.client_id && x.cluster !== person.cluster
+    && personName(x).toLowerCase().includes(find.trim().toLowerCase()));
+
+  const merge = async (other, sure = false) => {
+    if (!sure && !confirm(`Is ${personName(person)} the same person as ${personName(other)}?\n\nTheir photos are put together. This cannot be undone.`)) return;
+    setBusy(true);
+    try {
+      const r = await api(`/api/people/${person.cluster}/merge`, { method: 'POST', body: { into: other.cluster, sure } });
+      if (r.ok) { onMerged(r.cluster); return; }
+      if (confirm(`Both are together in ${plural(r.shared, 'photo')}, so they are probably two different people.\n\nMerge them anyway?`)) {
+        await merge(other, true);
+      }
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal onClose={onClose} width={720}>
+      <h2>Who is the same person as {personName(person)}?</h2>
+      <input className="merge-find" autoFocus value={find} placeholder="Find a name or number" onChange={(e) => setFind(e.target.value)} />
+      <div className="face-picks merge-picks">
+        {others.map((x) => (
+          <button key={x.cluster} className="face-pick" disabled={busy} onClick={() => merge(x)}>
+            <FaceCrop photoId={x.photo_id} bbox={x.bbox} size={64} />
+            <span className="face-pick-name">{personName(x)}</span>
+            <span className="muted small">{plural(x.photos, 'photo')}</span>
+          </button>
+        ))}
+        {others.length === 0 && <span className="muted">Nobody found.</span>}
+      </div>
+      <button className="btn" onClick={onClose}>Cancel</button>
+    </Modal>
   );
 }

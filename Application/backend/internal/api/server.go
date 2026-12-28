@@ -44,6 +44,7 @@ func New(cfg *config.Config) (*Server, error) {
 func (s *Server) Start() {
 	s.jobs.begin()
 	go s.faces.warmUp()
+	go s.watchGuestNames()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -110,6 +111,14 @@ func (s *Server) Handler() http.Handler {
 		"GET /api/guest/events":        s.getGuestEvents,
 		"POST /api/guest/events":       s.postGuestEvent,
 		"POST /api/guest/qr":           s.postGuestQR,
+
+		// guests and who they are in the photos
+		"GET /api/guests":                     s.getGuests,
+		"GET /api/guests/pending":             s.getGuestsPending,
+		"GET /api/guests/{id}/face":           s.getGuestFace,
+		"DELETE /api/guests/{id}":             s.deleteGuest,
+		"POST /api/guest-links/{id}/{action}": s.postGuestLink,
+		"POST /api/people/{cluster}/merge":    s.postPersonMerge,
 
 		// import, export, pipeline
 		"POST /api/import":              s.postImport,

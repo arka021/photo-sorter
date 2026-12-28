@@ -50,13 +50,14 @@ var steps = []step{
 	{ID: "events", Script: "group_events.py", Title: "Grouping into events", Detail: "Split each client's photos into events wherever there is a gap of more than 3 hours."},
 	{ID: "classify", Script: "classify_events.py", Title: "Sorting into folders", Detail: `CLIP looks at every photo and puts it into a folder by what is in it: first the main type (marriage, travel, birthday, stage show, family, ...), then the sub-folder (marriage/gaye holud, marriage/wedding, travel/river, ...). Photos it is not sure about go into "unsorted". Folders and limits are in ai/folder_rules.json. Photos you moved by hand stay where you put them.`},
 	{ID: "faces", Script: "scan_faces.py", Title: "Finding faces", Detail: "Find clear faces in the 1600 px work copy of each photo, never the original (MTCNN, 95% sure or more) and store a fingerprint (FaceNet)."},
-	{ID: "cluster", Script: "cluster_faces.py", Title: "Grouping people", Detail: "Faces with similar fingerprints become the same person; two faces in one photo never do."},
+	{ID: "cluster", Script: "cluster_faces.py", Title: "Grouping people", Detail: "Faces with similar fingerprints become the same person; two faces in one photo never do. People keep their number, name and guest."},
+	{ID: "guests", Script: "../guest_app/link_guests.py", Title: "Linking guests", Detail: "Look again for guests (Guest QR) that no person was found for yet. A clear match gets the guest's name; the rest waits on the Guests page."},
 	{ID: "quality", Script: "quality_check.py", Title: "Checking blur and eyes", Detail: `Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".`},
 	{ID: "similar", Script: "group_similar.py", Title: "Picking the best photos", Detail: `Group burst shots (alike and at most 5 seconds apart; without a capture time: almost the same picture) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.`},
 	{ID: "organize", Script: "client_folders.py", Title: "Building client folders", Detail: "Clients/<client>/<event>/: hard links from the same drive, checked copies from another drive (free space checked first); People/<person>/ as hard links. The source files are only read."},
 }
 
-var importSteps = []string{"scan", "analyze", "duplicates", "events", "classify", "faces", "cluster", "quality", "similar", "organize"}
+var importSteps = []string{"scan", "analyze", "duplicates", "events", "classify", "faces", "cluster", "guests", "quality", "similar", "organize"}
 
 // "Run all" in Settings for every client: everything except scan (needs a folder) and moving duplicates
 var runAllSteps = importSteps[1:]

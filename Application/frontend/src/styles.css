@@ -656,3 +656,19 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .file-reasons .file-name { font-weight: 600; color: var(--ink); }
 .file-reasons .file-why { color: var(--ink-2); }
 .file-reasons .file-path { display: block; color: var(--ink-2); font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; user-select: all; }
+
+/* Guests page: review of uncertain matches, and everybody who signed up */
+.nav-count { margin-left: auto; min-width: 22px; padding: 1px 7px; border-radius: 99px; background: var(--red); color: #fff; font-size: 12px; font-weight: 600; text-align: center; }
+.guest-reviews { display: grid; gap: 14px; margin-bottom: 28px; }
+.guest-review { display: grid; gap: 14px; }
+.guest-pair { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.guest-side { display: grid; justify-items: center; gap: 6px; width: 170px; text-align: center; }
+.guest-side img, .guest-side .face { width: 130px; height: 130px; border-radius: 50%; object-fit: cover; }
+.guest-score { font-weight: 600; font-size: 18px; width: 70px; text-align: center; }
+.guest-pair .guest-actions { margin-left: auto; }
+.guest-table { width: 100%; border-collapse: collapse; }
+.guest-table th, .guest-table td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.guest-table th { color: var(--muted); font-size: 13px; font-weight: 500; }
+.guest-table .badge { margin-right: 6px; }
+.merge-find { width: 100%; margin: 10px 0 14px; }
+.merge-picks { max-height: 50vh; overflow: auto; margin-bottom: 14px; }

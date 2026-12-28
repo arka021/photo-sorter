@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Guests in the People section
+- A guest's selfie is compared with the people of that event. A clear match gives the person the guest's name; an
+  unsure one waits on the new **Guests** page, with both faces side by side, to approve or reject.
+- A name typed in the app is never overwritten. A second guest for the same person goes to the review.
+- Guests without a match are tried again at every import.
+- **Undo link**, **Same person as...** (merge two people) and deleting a guest's data.
+- People keep their number, name and guest when faces are grouped or scanned again (before, names were lost).
+- One guest per phone number and event: signing up again updates the guest.
+- Until a guest is linked, face measurements and a small face picture are kept, at most 30 days. The consent text says so.
+
 ## [1.4.0] - 2026-12-28
 
 Guest photos by QR code: selfie or gallery photo, own photos only, ZIP download. Better similar photos.

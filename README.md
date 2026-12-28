@@ -148,12 +148,26 @@ downloads their own photos: one by one, or the selected ones as a ZIP, original 
 
 - Every thumbnail and download is checked on the server: a guest only gets photos matched to their own selfie. The
   session is a random key in a cookie and ends after 24 hours; the database only has its hash.
-- The selfie is kept in memory while the face is measured, never written to disk. Name, phone, both consents, their
+- The selfie itself is never stored. Face measurements and a 240 px face picture are kept until the guest is linked to a
+  person, at most 30 days. Name, phone, both consents, their
   time and the matched photos are stored (`guest_visitors`, `guest_matches`).
 - Offers are a separate box, off by default: only contact guests with `marketing_consent = true`.
 - Limits: 30 selfies per internet address and 5 searches per phone number in 10 minutes, 12 MB per selfie.
 - Phone numbers are not verified (no SMS code), and a selfie can be a picture of somebody else.
 - RAW photos are given as the original RAW file, which many phones cannot open.
+
+### Guests and people
+
+The guest's face is compared with the people of the event's client (`guest_app/link_guests.py`):
+
+- **Clear match** (80% or more, and 10 points better than the next person): the person gets the guest's name.
+- **Unsure** (65% or more), a person you named yourself, a person another guest has, or a phone number used before with
+  another face: **Guests** > **Pending review**, where you approve or reject.
+- **No match**: only the guest is saved; every import tries again ("Linking guests" in Settings does it too).
+
+Undo a link on the Guests page or the person's page. **Same person as...** on a person's page merges two people; this
+cannot be undone. Phone numbers are only shown in this app, never by the guest app. A selfie can be a picture of somebody
+else, so look at automatic names too. Deleting a guest does not remove the data from old database backups.
 
 ### Developing the React app
 
@@ -179,4 +193,6 @@ cd Application/frontend && npm run dev
 | `GUEST_PORT` | `8000` | guest app, web |
 | `GUEST_SESSION_HOURS` | `24` | guest app: how long a guest can open their photos |
 | `SELFIE_MAX_MB` | `12` | guest app |
+| `LINK_AUTO`, `LINK_GAP`, `LINK_REVIEW` | `0.80`, `0.10`, `0.65` | guest app: limits for linking a guest to a person |
+| `GUEST_FACE_DAYS` | `30` | guest app: how long the face of a guest who is not linked is kept |
 | `MATCH_THRESHOLD` | `0.72` | guest app: how alike a face must be (higher = stricter) |

@@ -234,7 +234,7 @@ func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) error {
 		}
 		// names of people only in a backup stay
 		_, err = execSQL(ctx, tx, `DELETE FROM people WHERE cluster NOT IN (SELECT DISTINCT person_cluster FROM faces WHERE person_cluster IS NOT NULL)
-			AND cluster NOT IN (SELECT cluster FROM backed_up_clusters)`)
+			AND cluster NOT IN (SELECT cluster FROM backed_up_clusters) AND cluster NOT IN (SELECT cluster FROM persons)`)
 		return err
 	})
 	if err != nil {
@@ -378,7 +378,7 @@ func (s *Server) getPeople(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	rows, err := query(ctx, pool, `
-		SELECT x.*, c.name AS client_name FROM (
+		SELECT x.*, c.name AS client_name, l.id AS link_id, l.status AS link_status, v.name AS guest_name FROM (
 		  SELECT f.person_cluster AS cluster, pe.name,
 		         count(DISTINCT f.photo_id)::int AS photos,
 		         min(p.client_id) AS client_id,
@@ -390,6 +390,8 @@ func (s *Server) getPeople(w http.ResponseWriter, r *http.Request) error {
 		  WHERE f.person_cluster IS NOT NULL AND ($1::int IS NULL OR p.client_id = $1)
 		  GROUP BY f.person_cluster, pe.name) x
 		LEFT JOIN clients c ON c.id = x.client_id
+		LEFT JOIN guest_person_links l ON l.cluster = x.cluster AND l.status IN ('auto', 'approved')
+		LEFT JOIN guest_visitors v ON v.id = l.guest_id
 		ORDER BY x.photos DESC, x.cluster`, client)
 	if err != nil {
 		return err
@@ -414,7 +416,7 @@ func (s *Server) putPerson(w http.ResponseWriter, r *http.Request) error {
 	}
 	if name != "" {
 		_, err = execSQL(ctx, pool, `INSERT INTO people (cluster, name) VALUES ($1, $2)
-			ON CONFLICT (cluster) DO UPDATE SET name = EXCLUDED.name`, cluster, name)
+			ON CONFLICT (cluster) DO UPDATE SET name = EXCLUDED.name, guest_id = NULL`, cluster, name) // yours now, not the guest's
 	} else {
 		_, err = execSQL(ctx, pool, "DELETE FROM people WHERE cluster = $1", cluster)
 	}

@@ -65,7 +65,7 @@ function PersonCard({ person, showClient }) {
       </Link>
       <PersonName person={person} />
       <Link to={`/person/${person.cluster}`} className="person-count">
-        {plural(person.photos, 'photo')}{showClient && person.client_name ? ` · ${person.client_name}` : ''}
+        {person.guest_name ? 'guest · ' : ''}{plural(person.photos, 'photo')}{showClient && person.client_name ? ` · ${person.client_name}` : ''}
       </Link>
     </div>
   );
