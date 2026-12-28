@@ -1,122 +1,172 @@
 """
 Guest app: the page a guest opens after scanning the event's QR code.
 
-    GET  /event/<slug>                         the page (static/event.html, same page for every event)
-    GET  /api/event/<slug>                     event name and studio name, for the page
-    POST /api/event/<slug>/selfie              consent + selfie -> the guest's matching photos
-    GET  /api/guest/<token>/photo/<photo_id>   a 512 px preview, only of that guest's matches
-    POST /api/guest/<token>/selection          the photos the guest ticked
+    GET  /event/<slug>                              the page (static/event.html, same for every event)
+    GET  /api/event/<slug>                          event name and studio name, for the page
+    POST /api/event/<slug>/selfie                   name, phone, consent, selfie -> starts a session
+    GET  /api/event/<slug>/photos                   the guest's matched photos (their numbers)
+    GET  /api/event/<slug>/photos/<id>/thumb        a 512 px preview
+    GET  /api/event/<slug>/photos/<id>/download     the original file
+    POST /api/event/<slug>/selection                save the ticked photos -> how many, how big
+    GET  /api/event/<slug>/download.zip             the ticked photos, original files, as one ZIP
+    POST /api/event/<slug>/end                      end the session (shared phone)
 
-The selfie is compared with every face the photo sorter already stored (matcher.py) and is
-deleted right after it has been measured; its fingerprint is not stored. Guests only ever get
-the existing 512 px preview copies, never an original or a file path.
+Every address below /photos, /selection and /download.zip checks the session AND that the photo
+is one of this guest's matches (security.guest_of and my_photos below). No file path is ever sent.
+The selfie is only held in memory while its face is measured; neither it nor its fingerprint is
+stored. Original photos are only read.
+
 Only these addresses exist: no admin pages, no API docs.
-Settings come from the project's .env (loaded by db.py): GUEST_HOST, GUEST_PORT,
-STUDIO_NAME and, optionally, SELFIE_MAX_MB (default 25), MATCH_THRESHOLD, MATCH_MAX_PHOTOS.
-Any common photo is accepted (JPEG, iPhone HEIC, PNG, WEBP, AVIF, GIF, BMP, TIFF) and turned into
-an upright JPEG of at most 1600 px before the face is measured.
+Settings (Application/.env, loaded by db.py): GUEST_HOST, GUEST_PORT, STUDIO_NAME and, optionally,
+SELFIE_MAX_MB (12), GUEST_SESSION_HOURS (24), MATCH_THRESHOLD.
+Any common photo is accepted (JPEG, iPhone HEIC, PNG, WEBP, AVIF, GIF, BMP, TIFF).
 
-Run (from the project folder):
-    .\\ai\\venv\\Scripts\\python.exe guest_app\\main.py
+Run (from Application/guest_app):
+    ..\\ai\\venv\\Scripts\\python.exe main.py
 then open http://localhost:8000/event/test
 """
 
 import io
 import os
 import re
-import secrets
 import threading
+import zipfile
 from html import escape
 from pathlib import Path
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
+from psycopg2.extras import execute_values
+from starlette.formparsers import MultiPartParser
 
 import db  # adds ai/ to sys.path and loads .env (same settings as the ai/ scripts)
 import faces
 import matcher
-from psycopg2.extras import execute_values
+import security
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-SELFIE_DIR = db.GUEST_DIR / "selfies"  # Data/guest/selfies
 PREVIEW_DIR = db.PREVIEW_DIR.resolve()  # the photo sorter's 512 px copies (Data/previews)
 
 GUEST_HOST = os.getenv("GUEST_HOST", "127.0.0.1")
 GUEST_PORT = int(os.getenv("GUEST_PORT", "8000"))
 STUDIO_NAME = os.getenv("STUDIO_NAME", "Photo Studio")
-SELFIE_MAX_MB = float(os.getenv("SELFIE_MAX_MB", "25"))
+
+# uploads bigger than 1 MB would be put in a temporary file: keep the selfie in memory instead
+# (security.Guard refuses anything bigger than SELFIE_MAX_MB)
+MultiPartParser.spool_max_size = int(security.SELFIE_MAX_MB * 1024 * 1024) + 1024 * 1024
 
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")  # same rule as the guest_events table
+PHONE_RE = re.compile(r"^[6-9][0-9]{9}$")          # same rule as the guest_visitors table
 # photo formats a guest may send. Only these readers are tried, so no other file type is ever parsed.
 # JPEG also reads MPO (the JPEG many Samsung/Sony phones write); HEIF = iPhone HEIC (pillow-heif).
 register_heif_opener()
 Image.init()
 SELFIE_FORMATS = [f for f in ("JPEG", "PNG", "WEBP", "HEIF", "AVIF", "GIF", "BMP", "TIFF") if f in Image.OPEN]
 SELFIE_SIDE = 1600  # same size the face finder works at (ai/face_engine.py WORK_SIZE)
-TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+MB = 1024 * 1024
 
 # docs_url/redoc_url/openapi_url=None: no automatic API pages, guests only see what we build
 app = FastAPI(title="Guest photos", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(security.Guard)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ---------- checks ----------
 
 def find_event(slug):
-    """The event of this link, or a 404 error with a friendly message."""
+    """The event {id, name, client_id} of this link, or a 404 error with a friendly message."""
     if not SLUG_RE.fullmatch(slug or ""):
         raise HTTPException(404, "This event link is not valid. Please scan the QR code again.")
-    event = db.get_event(slug)
+    event = db.fetch_one("SELECT id, name, client_id FROM guest_events WHERE slug = %s", (slug,))
     if not event:
         raise HTTPException(404, "We could not find this event. Please scan the QR code again.")
     return event
 
 
+def clean_name(name):
+    name = " ".join("".join(c if c.isprintable() else " " for c in name).split())
+    if not any(c.isalpha() for c in name) or len(name) > 100:
+        raise HTTPException(400, "Please enter your name.")
+    return name
+
+
+def clean_phone(phone):
+    """10 digits. Spaces, dashes, a leading 0 and +91 are fine."""
+    digits = re.sub(r"[\s()./-]", "", phone)
+    digits = re.sub(r"^(\+91|0091|91(?=\d{10}$)|0)", "", digits)
+    if not PHONE_RE.fullmatch(digits):
+        raise HTTPException(400, "Please enter a valid 10-digit mobile number.")
+    return digits
+
+
+def ticked(value):
+    return value.strip().lower() in ("true", "on", "yes", "1")
+
+
 def read_selfie(upload):
-    """
-    The selfie as JPEG bytes: any common photo format, turned upright (phone rotation tag),
-    transparent parts on white, at most SELFIE_SIDE px. Checks it is a real photo and not too big.
-    """
-    limit = int(SELFIE_MAX_MB * 1024 * 1024)
-    data = upload.file.read(limit + 1)
+    """The selfie as an upright picture of at most SELFIE_SIDE px, after checking it is a photo."""
+    data = upload.file.read()
     if not data:
         raise HTTPException(400, "We did not receive a photo. Please try again.")
-    if len(data) > limit:
-        raise HTTPException(413, f"The photo is too large (more than {SELFIE_MAX_MB:g} MB). Please choose a smaller one.")
     try:
         with Image.open(io.BytesIO(data), formats=SELFIE_FORMATS) as img:
             img.seek(0)                      # animated GIF/WEBP: the first picture
+            img.draft("RGB", (SELFIE_SIDE, SELFIE_SIDE))
             img = ImageOps.exif_transpose(img)
             img.thumbnail((SELFIE_SIDE, SELFIE_SIDE))
             if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
                 rgba = img.convert("RGBA")
                 img = Image.new("RGB", rgba.size, "white")
                 img.paste(rgba, mask=rgba.getchannel("A"))
-            else:
-                img = img.convert("RGB")
-            out = io.BytesIO()
-            img.save(out, "JPEG", quality=92)  # a new file: none of the photo's EXIF/GPS is kept
+            return img.convert("RGB")
     except Image.DecompressionBombError:
         raise HTTPException(413, "The photo is too large. Please choose a smaller one.")
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError):
-        raise HTTPException(400, "This file is not a photo we can open. Please choose a JPG, PNG or HEIC photo.")
-    return out.getvalue()
+        raise HTTPException(400, "This file is not a photo we can open. Please take a new selfie.")
 
 
 def message_page(status, message):
-    """A small mobile-friendly page for errors on /event/<slug>."""
+    """A small mobile-friendly page for errors on addresses the browser opens itself."""
     return HTMLResponse(
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
         f"<title>{escape(STUDIO_NAME)}</title></head>"
         "<body style='font-family:system-ui,sans-serif;padding:24px;line-height:1.5'>"
-        f"<h2>{escape(STUDIO_NAME)}</h2><p>{escape(message)}</p></body></html>",
+        f"<h2>{escape(STUDIO_NAME)}</h2><p>{escape(message)}</p>"
+        "<p><a href='javascript:history.back()'>Back</a></p></body></html>",
         status_code=status,
     )
+
+
+# ---------- the guest's own photos ----------
+
+def my_photos(guest, extra="", params=()):
+    """Photos matched for THIS guest and still belonging to the event's client, best first."""
+    return db.fetch_all(
+        "SELECT p.id, p.preview_path, p.path, p.client_file FROM guest_matches m "
+        "JOIN photos p ON p.id = m.photo_id JOIN guest_events e ON e.id = %s AND e.client_id = p.client_id "
+        f"WHERE m.guest_id = %s {extra} ORDER BY m.similarity DESC, p.id",
+        (guest["event_id"], guest["id"], *params),
+    )
+
+
+def my_photo(request, slug, photo_id):
+    found = my_photos(security.guest_of(request, slug), "AND p.id = %s", (photo_id,))
+    if not found:  # not there, or somebody else's: the same answer
+        raise HTTPException(404, "Photo not found")
+    return found[0]
+
+
+def original_file(photo):
+    """The original; when its drive is not connected, the copy in Clients/. None when both are gone."""
+    for name in (photo["path"], photo["client_file"]):
+        if name and Path(name).is_file():
+            return Path(name)
+    return None
 
 
 # ---------- pages and API ----------
@@ -127,94 +177,174 @@ def event_page(slug: str):
         find_event(slug)
     except HTTPException as e:
         return message_page(e.status_code, e.detail)
-    page = STATIC_DIR / "event.html"
-    if not page.is_file():
-        return message_page(503, "The guest page is not ready yet (static/event.html is missing).")
-    return FileResponse(page, headers={"Cache-Control": "no-cache"})
+    return FileResponse(STATIC_DIR / "event.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/event/{slug}")
 def event_info(slug: str):
-    event = find_event(slug)
-    return {"event": event["name"], "studio": STUDIO_NAME}
+    return {"event": find_event(slug)["name"], "studio": STUDIO_NAME, "maxMb": security.SELFIE_MAX_MB}
 
 
 @app.post("/api/event/{slug}/selfie")
 def receive_selfie(
-    slug: str,
-    consent: str = Form(...),
+    request: Request, response: Response, slug: str,
+    name: str = Form(""), phone: str = Form(""),
+    consent: str = Form(""), marketing: str = Form(""),
     selfie: UploadFile = File(...),
 ):
-    """Guests only scan the QR code and take a selfie: no name or phone number is asked."""
     event = find_event(slug)
-    if consent.strip().lower() not in ("true", "on", "yes", "1"):
-        raise HTTPException(400, "Please tick the consent box first.")
+    if not ticked(consent):
+        raise HTTPException(400, "Please tick the box that lets us use your selfie.")
+    name, phone, wants_offers = clean_name(name), clean_phone(phone), ticked(marketing)
 
-    data = read_selfie(selfie)
-    SELFIE_DIR.mkdir(parents=True, exist_ok=True)
-    path = SELFIE_DIR / (secrets.token_hex(16) + ".jpg")  # random: no guest name in it, impossible to guess
-    path.write_bytes(data)
+    img = read_selfie(selfie)
     try:
-        embedding = faces.selfie_embedding(path)
-    except faces.NoFaceError as e:
+        embedding = faces.selfie_embedding(img)
+    except (faces.NoFaceError, faces.ManyFacesError) as e:
         raise HTTPException(422, str(e))
     finally:
-        path.unlink(missing_ok=True)  # the selfie is gone as soon as it is measured, also on errors
+        selfie.file.close()
+        del img
+    # only real searches count, so retaking a dark selfie does not lock a guest out
+    if wait := security.phone_limit.hit((event["id"], phone)):
+        raise HTTPException(429, security.wait_message(wait), {"Retry-After": str(wait)})
 
-    found = matcher.find_photos(embedding)  # [(photo_id, similarity)], best first
-    token = secrets.token_urlsafe(24)
+    found = matcher.find_photos(event["client_id"], embedding)  # [(photo_id, similarity)], best first
+    token, token_hash = security.new_token()
+    values = {
+        "event": event["id"], "name": name, "phone": phone, "offers": wants_offers,
+        "hash": token_hash, "hours": security.SESSION_HOURS,
+    }
+    # another selfie in the same browser with the same number: the same guest, with new matches
+    before = security.session(request, slug)
     with db.get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO guest_visitors (event_id, consent_given, access_token) VALUES (%s, TRUE, %s) RETURNING id",
-            (event["id"], token),
-        )
-        guest_id = cur.fetchone()[0]
+        if before and before["phone"] == phone:
+            guest_id = before["id"]
+            cur.execute(
+                "UPDATE guest_visitors SET name = %(name)s, consent_time = now(), marketing_consent = %(offers)s, "
+                "marketing_consent_time = CASE WHEN %(offers)s THEN now() END, token_hash = %(hash)s, "
+                "token_expires_at = now() + %(hours)s * interval '1 hour' WHERE id = %(id)s",
+                {**values, "id": guest_id},
+            )
+            cur.execute("DELETE FROM guest_matches WHERE guest_id = %s", (guest_id,))
+        else:
+            cur.execute(
+                "INSERT INTO guest_visitors (event_id, name, phone, consent_given, marketing_consent, "
+                "marketing_consent_time, token_hash, token_expires_at) VALUES (%(event)s, %(name)s, %(phone)s, TRUE, "
+                "%(offers)s, CASE WHEN %(offers)s THEN now() END, %(hash)s, now() + %(hours)s * interval '1 hour') "
+                "RETURNING id",
+                values,
+            )
+            guest_id = cur.fetchone()[0]
         if found:
             execute_values(cur, "INSERT INTO guest_matches (guest_id, photo_id, similarity) VALUES %s",
                            [(guest_id, pid, round(sim, 4)) for pid, sim in found])
-    return {
-        "token": token,
-        "photos": [{"id": pid, "url": f"/api/guest/{token}/photo/{pid}"} for pid, _ in found],
-    }
+    security.set_session(response, request, slug, token)
+    response.headers["Cache-Control"] = "no-store"
+    return {"photos": [pid for pid, _ in found]}
 
 
-def guest_of(token):
-    """The guest with this access key, or 404."""
-    if not TOKEN_RE.fullmatch(token or ""):
-        raise HTTPException(404, "Not found")
-    guest = db.fetch_one("SELECT id FROM guest_visitors WHERE access_token = %s", (token,))
-    if not guest:
-        raise HTTPException(404, "Not found")
-    return guest
+@app.get("/api/event/{slug}/photos")
+def guest_photos(request: Request, response: Response, slug: str):
+    """All matched photos. Only numbers, so even thousands are quick; the page then asks for the
+    thumbnails a part at a time."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"photos": [p["id"] for p in my_photos(security.guest_of(request, slug))]}
 
 
-@app.get("/api/guest/{token}/photo/{photo_id}")
-def guest_photo(token: str, photo_id: int):
-    """A matched photo's 512 px preview. Only photos that matched THIS guest; never the original."""
-    guest = guest_of(token)
-    row = db.fetch_one(
-        "SELECT p.preview_path FROM guest_matches m JOIN photos p ON p.id = m.photo_id "
-        "WHERE m.guest_id = %s AND m.photo_id = %s",
-        (guest["id"], photo_id),
-    )
-    preview = Path(row["preview_path"]).resolve() if row and row["preview_path"] else None
+@app.get("/api/event/{slug}/photos/{photo_id}/thumb")
+def guest_thumb(request: Request, slug: str, photo_id: int):
+    photo = my_photo(request, slug, photo_id)
+    preview = Path(photo["preview_path"]).resolve() if photo["preview_path"] else None
     if not preview or preview.parent != PREVIEW_DIR or not preview.is_file():
-        raise HTTPException(404, "Not found")
+        raise HTTPException(404, "Photo not found")
     return FileResponse(preview, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
-@app.post("/api/guest/{token}/selection")
-def save_selection(token: str, photo_ids: list[int] = Body(..., embed=True)):
-    """Save which matched photos the guest ticked (the others are unticked)."""
-    guest = guest_of(token)
+@app.get("/api/event/{slug}/photos/{photo_id}/download")
+def guest_download(request: Request, slug: str, photo_id: int):
+    try:
+        file = original_file(my_photo(request, slug, photo_id))
+    except HTTPException as e:
+        return message_page(e.status_code, e.detail)
+    if not file:
+        return message_page(404, "This photo is not available right now. Please ask the studio.")
+    return FileResponse(file, filename=file.name, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/event/{slug}/selection")
+def save_selection(request: Request, slug: str, photos: list[int] = Body(..., embed=True)):
+    """Save which matched photos are ticked. Numbers that are not this guest's are ignored."""
+    guest = security.guest_of(request, slug)
     with db.get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "UPDATE guest_matches SET selected = (photo_id = ANY(%s)) WHERE guest_id = %s",
-            (photo_ids, guest["id"]),
-        )
-        cur.execute("SELECT count(*) FROM guest_matches WHERE guest_id = %s AND selected", (guest["id"],))
-        selected = cur.fetchone()[0]
-    return {"ok": True, "selected": selected}
+        cur.execute("UPDATE guest_matches SET selected = (photo_id = ANY(%s::int[])) WHERE guest_id = %s",
+                    ([n for n in photos if 0 < n < 2**31], guest["id"]))
+    files = [original_file(p) for p in my_photos(guest, "AND m.selected")]
+    there = [f for f in files if f]
+    return {"selected": len(files), "missing": len(files) - len(there), "bytes": sum(f.stat().st_size for f in there)}
+
+
+class _Pipe:
+    """What zipfile writes, taken out again piece by piece: the ZIP is never whole in memory or on disk."""
+
+    def __init__(self):
+        self.parts = []
+
+    def write(self, data):
+        self.parts.append(bytes(data))
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def take(self):
+        out, self.parts = b"".join(self.parts), []
+        return out
+
+
+def zip_stream(files):
+    """The files, unchanged and not packed smaller (photos already are), as a ZIP."""
+    pipe, names = _Pipe(), set()
+    with zipfile.ZipFile(pipe, "w", zipfile.ZIP_STORED) as z:
+        for file in files:
+            name, n = file.name, 2
+            while name.lower() in names:
+                name, n = f"{file.stem} ({n}){file.suffix}", n + 1
+            names.add(name.lower())
+            try:
+                source = open(file, "rb")
+            except OSError:
+                continue  # its drive was removed just now: the others still arrive
+            with source:
+                info = zipfile.ZipInfo.from_file(file, name, strict_timestamps=False)
+                with z.open(info, "w", force_zip64=info.file_size > 2**31 - 1) as target:
+                    while data := source.read(MB):
+                        target.write(data)
+                        yield pipe.take()
+    yield pipe.take()
+
+
+@app.get("/api/event/{slug}/download.zip")
+def guest_zip(request: Request, slug: str):
+    try:
+        guest = security.guest_of(request, slug)
+    except HTTPException as e:
+        return message_page(e.status_code, e.detail)
+    files = [f for p in my_photos(guest, "AND m.selected") if (f := original_file(p))]
+    if not files:
+        return message_page(404, "No photos are selected, or they are not available right now.")
+    return StreamingResponse(zip_stream(files), media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="{slug}-photos.zip"', "Cache-Control": "no-store",
+    })
+
+
+@app.post("/api/event/{slug}/end")
+def end_session(request: Request, response: Response, slug: str):
+    if guest := security.session(request, slug):
+        with db.get_conn() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE guest_visitors SET token_hash = NULL, token_expires_at = NULL WHERE id = %s", (guest["id"],))
+    response.delete_cookie(security.COOKIE, path=security.cookie_path(slug))
+    return {"ok": True}
 
 
 if __name__ == "__main__":
@@ -223,4 +353,5 @@ if __name__ == "__main__":
     # load the face models in the background now, so the first guest does not wait for them
     threading.Thread(target=faces.warm_up, daemon=True).start()
     print(f"Guest app: http://localhost:{GUEST_PORT}/event/test   (Ctrl+C to stop)")
-    uvicorn.run(app, host=GUEST_HOST, port=GUEST_PORT)
+    # proxy headers only from this PC: the tunnel runs here and passes on the guest's own address
+    uvicorn.run(app, host=GUEST_HOST, port=GUEST_PORT, proxy_headers=True, forwarded_allow_ips="127.0.0.1,::1")
