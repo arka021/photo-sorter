@@ -1,8 +1,8 @@
 <!doctype html>
 <!--
   Guest page: opened from the event's QR code at /event/<slug> (served by main.py).
-  Steps on one page: 1. form (name, WhatsApp, consent)  2. front camera + selfie  3. "please wait".
-  Behaviour is in event.js, the look in event.css.
+  Steps on one page: 1. name, phone, consent  2. front camera + selfie  3. "please wait"
+  4. gallery: select and download. Behaviour is in event.js, the look in event.css.
 -->
 <html lang="en">
 <head>
@@ -18,27 +18,38 @@
       <p class="studio" id="studio">&nbsp;</p>
       <h1 id="event-name">Find your photos</h1>
     </header>
+    <p class="offline" id="offline" role="status" hidden>No internet connection. We will go on when it is back.</p>
 
-    <!-- step 1: consent, then the camera (no name or phone number asked) -->
+    <!-- step 1: who the guest is, and consent -->
     <section id="step-form">
       <p class="intro">Take one selfie and we will find your photos from this event.</p>
       <form id="form" novalidate>
+        <label for="name">Your name</label>
+        <input type="text" id="name" autocomplete="name" maxlength="100" required>
+
+        <label for="phone">Mobile number</label>
+        <div class="phone">
+          <span>+91</span>
+          <input type="tel" id="phone" autocomplete="tel-national" inputmode="tel" maxlength="16" placeholder="98765 43210" required>
+        </div>
+
         <label class="consent">
           <input id="consent" type="checkbox">
-          <span>I agree my selfie will be used only to find my photos.</span>
+          <span>I agree that my selfie is used to find my photos. It is deleted right after the search.</span>
+        </label>
+        <label class="consent optional">
+          <input id="marketing" type="checkbox">
+          <span>Optional: the studio may send me offers and news.</span>
         </label>
 
         <p class="error" id="form-error" role="alert" hidden></p>
-        <button type="submit" id="to-camera" class="primary" disabled>Open camera</button>
-        <button type="button" id="to-gallery" disabled>Upload from gallery</button>
-        <!-- no capture attribute: the phone offers its gallery / files -->
-        <input type="file" id="gallery" accept="image/*,.heic,.heif,.avif" hidden>
+        <button type="submit" id="to-camera" class="primary">Continue to selfie</button>
       </form>
     </section>
 
     <!-- step 2: selfie -->
     <section id="step-camera" hidden>
-      <p class="intro">Look at the camera, face fully visible, no sunglasses.</p>
+      <p class="intro">Only you in the picture. Look at the camera, no sunglasses.</p>
       <div class="viewer">
         <video id="video" autoplay playsinline muted></video>
         <img id="shot" alt="Your selfie" hidden>
@@ -51,7 +62,7 @@
       </div>
       <div class="buttons" id="review-buttons" hidden>
         <button type="button" id="retake">Retake</button>
-        <button type="button" id="send" class="primary">Send selfie</button>
+        <button type="button" id="send" class="primary">Find my photos</button>
       </div>
 
       <!-- while the selfie is being sent: real upload progress -->
@@ -65,12 +76,10 @@
         Use the phone camera instead
         <input type="file" id="file" accept="image/*,.heic,.heif,.avif" capture="user">
       </label>
-      <button type="button" class="link" id="gallery-instead">Choose a photo from the gallery instead</button>
       <button type="button" class="link" id="back">Back</button>
     </section>
 
-    <!-- step 3: selfie received, finding the photos.
-         The status line is set by event.js (setStatus); Step 3 will feed it the server's real progress. -->
+    <!-- step 3: selfie received, finding the photos -->
     <section id="step-done" hidden>
       <div class="finder" aria-hidden="true">
         <img id="done-selfie" alt="">
@@ -78,36 +87,34 @@
         <span class="scan"></span>
       </div>
       <h2>We got your selfie, please wait.</h2>
-      <p class="status" id="status" role="status" aria-live="polite">Finding your photos<span class="dots"></span></p>
-      <p class="intro">This can take a minute. Please keep this page open.</p>
+      <p class="status" role="status">Finding your photos<span class="dots"></span></p>
+      <p class="intro">Please keep this page open.</p>
     </section>
 
-    <!-- step 4: the photos the guest's face was found in; tick the ones you want -->
+    <!-- step 4: the photos the guest's face was found in -->
     <section id="step-results" hidden>
       <h2 id="results-title">Your photos</h2>
-      <p class="intro">Tap the photos you want, then press Save.</p>
+      <p class="intro">Tap the photos you want, then download them.</p>
       <div class="results-tools">
         <button type="button" class="link" id="select-all">Select all</button>
-        <span id="selected-count" class="count"></span>
+        <span id="selected-count" class="count" role="status"></span>
       </div>
       <div class="grid" id="grid"></div>
-      <p class="error" id="results-error" role="alert" hidden></p>
-      <button type="button" id="save" class="primary sticky" disabled>Save my selection</button>
+      <button type="button" id="more" hidden>Show more photos</button>
+      <div class="download-bar">
+        <p class="error" id="results-error" role="alert" hidden></p>
+        <p class="notice" id="results-notice" role="status" hidden></p>
+        <button type="button" id="download" class="primary" disabled>Select photos to download</button>
+      </div>
+      <button type="button" class="link" id="new-selfie">Photos missing? Take another selfie</button>
+      <button type="button" class="link" id="end">Finish on this phone</button>
     </section>
 
     <!-- no photo matched -->
     <section id="step-none" hidden>
       <h2>We could not find your photos yet</h2>
-      <p class="intro">Try another selfie: face the camera, good light, no sunglasses.</p>
+      <p class="intro">Try another selfie: face the camera, good light, no sunglasses. New photos may also be added later.</p>
       <button type="button" class="primary" id="try-again">Take another selfie</button>
-    </section>
-
-    <!-- selection saved -->
-    <section id="step-saved" hidden>
-      <div class="done-icon" aria-hidden="true">&#10003;</div>
-      <h2 id="saved-title">Saved!</h2>
-      <p class="intro">Thank you. The studio will send you these photos.</p>
-      <button type="button" class="link" id="change">Change my selection</button>
     </section>
   </main>
 

@@ -53,9 +53,12 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-colo
   border: 1px solid var(--line); border-right: 0; border-radius: 12px 0 0 12px;
   background: var(--bg); color: var(--muted); font-size: 17px;
 }
-.phone input { border-radius: 0 12px 12px 0; }
+.phone input { border-radius: 0 12px 12px 0; min-width: 0; }
+input[aria-invalid="true"] { border-color: var(--error); }
 
 .consent { display: flex; gap: 12px; align-items: flex-start; font-weight: 400; margin-top: 20px; cursor: pointer; }
+/* the optional box looks lighter than the one that is needed */
+.consent.optional { color: var(--muted); margin-top: 12px; }
 .consent input { width: 22px; height: 22px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
 
 button {
@@ -125,26 +128,37 @@ button.link { background: none; border: 0; color: var(--accent); min-height: 40p
 .count { color: var(--muted); font-size: 15px; }
 .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
 @media (min-width: 440px) { .grid { grid-template-columns: repeat(4, 1fr); } }
-.pick {
-  position: relative; display: block; margin: 0; aspect-ratio: 1; border-radius: 10px;
-  overflow: hidden; background: var(--bg); cursor: pointer; font-weight: 400;
-}
+.pick { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--line); }
+.pick label { position: absolute; inset: 0; margin: 0; cursor: pointer; font-weight: 400; }
 .pick img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .15s; }
 .pick input { position: absolute; opacity: 0; pointer-events: none; }
 .pick .tick {
-  position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; border-radius: 50%;
+  position: absolute; top: 6px; right: 6px; z-index: 1; width: 26px; height: 26px; border-radius: 50%;
   border: 2px solid #fff; background: rgba(0, 0, 0, .35); color: #fff;
   display: grid; place-items: center; font-size: 15px; line-height: 1;
 }
 .pick input:checked ~ .tick { background: var(--accent); border-color: var(--accent); }
 .pick input:checked ~ .tick::after { content: "\2713"; }
-.pick input:checked ~ img { transform: scale(.92); border-radius: 8px; }
+.pick input:checked ~ img { transform: scale(.88); border-radius: 8px; }
 .pick input:focus-visible ~ .tick { outline: 3px solid var(--accent); outline-offset: 2px; }
-button.sticky { position: sticky; bottom: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, .15); }
-.done-icon {
-  width: 72px; height: 72px; margin: 18px auto 6px; border-radius: 50%;
-  display: grid; place-items: center; font-size: 38px; color: #fff; background: #2e7d32;
+/* download only this photo: a 40 px touch area in the corner */
+.pick .one {
+  position: absolute; left: 0; bottom: 0; width: 40px; height: 40px; display: grid; place-items: center;
+  background: rgba(0, 0, 0, .55); color: #fff; border-radius: 0 10px 0 0; text-decoration: none; font-size: 20px;
 }
+.pick .again { display: none; }
+.pick.failed .again {
+  display: block; position: absolute; inset: 0; margin: 0; min-height: 0; border: 0; border-radius: 0;
+  background: var(--bg); color: var(--accent); font-size: 14px;
+}
+.pick.failed .one { display: none; }
+
+/* stays at the bottom of the screen while the photos scroll */
+.download-bar { position: sticky; bottom: 0; z-index: 2; background: #fff; padding: 10px 0 12px; }
+.download-bar button { margin-top: 0; }
+.download-bar .error, .notice { margin: 0 0 10px; }
+.notice { background: #e8f1fb; border-radius: 10px; padding: 10px 12px; font-size: 15px; }
+.offline { background: #fff4e0; border-radius: 10px; padding: 10px 12px; margin: 10px 0; text-align: center; }
 
 /* people who turned off animations in their phone settings get a still picture */
 @media (prefers-reduced-motion: reduce) {

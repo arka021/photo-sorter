@@ -1,11 +1,11 @@
 // Guest page behaviour (plain JavaScript, no libraries).
-//  1. read the event name and studio name from /api/event/<slug>
-//  2. consent: the "Open camera" button stays disabled until the box is ticked (no name or phone asked)
-//  3. front camera (getUserMedia, facingMode "user"), take a selfie, retake or send;
-//     or "Upload from gallery": pick a photo the phone already has
-//  4. send the consent and the selfie to /api/event/<slug>/selfie, "finding your photos" while
-//     the server compares the face with the library
-//  5. the matching photos as a grid: tap to tick, Save sends the selection
+//  1. read the event and studio name; if this browser still has a session, go straight to its photos
+//  2. name, phone and consent are checked (the server checks them again)
+//  3. front camera (getUserMedia, facingMode "user"), take a selfie, retake or send
+//  4. send it; the server answers with the numbers of the guest's photos and a session cookie
+//     (HttpOnly: this script cannot read it)
+//  5. gallery: thumbnails come PAGE at a time while scrolling; tap to select, download one photo
+//     or all selected ones as a ZIP
 // The camera only works on https or on localhost. If it cannot open, the phone's own camera
 // app is offered instead (file input with capture="user").
 
@@ -15,71 +15,105 @@
   const slug = decodeURIComponent(location.pathname.split('/').filter(Boolean)[1] || '');
   const api = '/api/event/' + encodeURIComponent(slug);
   const MAX_SIDE = 1280; // the selfie is made no bigger than this: enough for a face, quick to send
-  const MAX_MB = 25;     // same limit as the server (SELFIE_MAX_MB): for photos sent unchanged
+  const PAGE = 30;       // thumbnails loaded at a time
+  const RETRIES = 3;     // for a thumbnail on a slow network, before it asks for a tap
+  let maxMb = 12;        // the server's own limit, from /api/event/<slug>
 
   const $ = (id) => document.getElementById(id);
   const steps = {
     form: $('step-form'), camera: $('step-camera'), done: $('step-done'),
-    results: $('step-results'), none: $('step-none'), saved: $('step-saved'),
+    results: $('step-results'), none: $('step-none'),
   };
-  let stream = null;   // the live camera
-  let selfie = null;   // the photo to send (a Blob)
-  let token = null;    // this guest's access key, from the server
-  let source = 'camera'; // where the selfie came from: 'camera' or 'gallery' (Retake does the same again)
+  let stream = null;        // the live camera
+  let selfie = null;        // the photo to send (a Blob)
+  let photos = [];          // numbers of the guest's photos, best match first
+  let shown = 0;            // how many of them are in the grid
+  const selected = new Set();
 
   function show(step) {
     Object.entries(steps).forEach(([name, el]) => { el.hidden = name !== step; });
     window.scrollTo(0, 0);
   }
 
-  function showError(el, text) {
+  function showText(el, text) {
     el.textContent = text || '';
     el.hidden = !text;
   }
 
-  // ---------- 1. event and studio name ----------
-  fetch(api)
-    .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
-    .then(({ ok, data }) => {
-      if (!ok) throw new Error(data.detail || 'We could not find this event.');
+  const OFFLINE = 'No internet connection. Please try again.';
+
+  // JSON from the server, or an Error with a message for the guest (and .status)
+  async function call(path, options) {
+    let res;
+    try {
+      res = await fetch(api + path, options);
+    } catch (e) {
+      throw new Error(OFFLINE);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const err = new Error(typeof data.detail === 'string' ? data.detail : 'Something went wrong. Please try again.');
+    err.status = res.status;
+    throw err;
+  }
+
+  const online = () => { $('offline').hidden = navigator.onLine !== false; };
+  window.addEventListener('online', online);
+  window.addEventListener('offline', online);
+
+  // ---------- 1. event, and a session from before ----------
+  async function start() {
+    online();
+    try {
+      const data = await call('');
       $('studio').textContent = data.studio;
       $('event-name').textContent = data.event;
       document.title = data.event + ' – ' + data.studio;
-    })
-    .catch((e) => {
-      showError($('form-error'), e.message || 'Please check your internet connection and reload.');
+      maxMb = data.maxMb || maxMb;
+      $('to-camera').disabled = false;
+    } catch (e) {
+      showText($('form-error'), e.status ? e.message : 'Please check your internet connection and reload.');
       $('to-camera').disabled = true;
-      $('to-gallery').disabled = true;
-      $('consent').disabled = true;
-    });
+      return;
+    }
+    try {
+      const data = await call('/photos');
+      if (data.photos.length) showResults(data.photos);
+    } catch (e) { /* no session: the form is already there */ }
+  }
 
-  // ---------- 2. consent ----------
-  $('consent').addEventListener('change', () => {
-    $('to-camera').disabled = !$('consent').checked;
-    $('to-gallery').disabled = !$('consent').checked;
-  });
+  // ---------- 2. name, phone, consent ----------
+  // the same rules as main.py (clean_phone)
+  function cleanPhone(text) {
+    const digits = text.replace(/[\s()./-]/g, '').replace(/^(\+91|0091|91(?=\d{10}$)|0)/, '');
+    return /^[6-9][0-9]{9}$/.test(digits) ? digits : null;
+  }
 
-  // gallery: the file picker must be opened straight from a tap, so these call click() directly
-  $('to-gallery').addEventListener('click', () => {
-    if (!$('consent').checked) { showError($('form-error'), 'Please tick the consent box first.'); return; }
-    $('gallery').value = '';
-    $('gallery').click();
-  });
-  $('gallery-instead').addEventListener('click', () => { $('gallery').value = ''; $('gallery').click(); });
+  function formProblem() {
+    if (!/\p{L}/u.test($('name').value)) return ['name', 'Please enter your name.'];
+    if (!cleanPhone($('phone').value)) return ['phone', 'Please enter a valid 10-digit mobile number.'];
+    if (!$('consent').checked) return ['consent', 'Please tick the box that lets us use your selfie.'];
+    return null;
+  }
 
   $('form').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (!$('consent').checked) { showError($('form-error'), 'Please tick the consent box first.'); return; }
-    showError($('form-error'), '');
+    const problem = formProblem();
+    ['name', 'phone', 'consent'].forEach((id) => $(id).setAttribute('aria-invalid', String(!!problem && problem[0] === id)));
+    showText($('form-error'), problem && problem[1]);
+    if (problem) { $(problem[0]).focus(); return; }
+    toCamera();
+  });
+
+  function toCamera() {
     show('camera');
     startCamera();
-  });
+  }
 
   // ---------- 3. camera ----------
   async function startCamera() {
-    source = 'camera';
     resetShot();
-    showError($('camera-error'), '');
+    showText($('camera-error'), '');
     $('fallback').hidden = true;
     $('take').disabled = true;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -91,6 +125,7 @@
         video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 1280 } },
         audio: false,
       });
+      if (steps.camera.hidden) { stopCamera(); return; } // the guest went back while it started
       const video = $('video');
       video.srcObject = stream;
       await video.play().catch(() => {});
@@ -112,7 +147,7 @@
 
   function cameraFailed(text) {
     stopCamera();
-    showError($('camera-error'), text);
+    showText($('camera-error'), text);
     $('fallback').hidden = false; // the phone's own camera app still works
     $('live-buttons').hidden = true;
   }
@@ -146,7 +181,6 @@
     $('video').hidden = true;
     $('live-buttons').hidden = true;
     $('review-buttons').hidden = false;
-    $('retake').textContent = source === 'gallery' ? 'Choose another' : 'Retake';
   }
 
   $('take').addEventListener('click', async () => {
@@ -158,20 +192,21 @@
   });
 
   $('retake').addEventListener('click', () => {
-    if (source === 'gallery') { $('gallery').value = ''; $('gallery').click(); }
-    else if ($('fallback').hidden) startCamera();
-    else { resetShot(); $('live-buttons').hidden = true; $('file').value = ''; }
+    showText($('camera-error'), '');
+    if ($('fallback').hidden) startCamera();
+    else { resetShot(); $('live-buttons').hidden = true; $('file').value = ''; $('file').click(); }
   });
 
-  // a photo file (gallery, or the phone's camera app). If this browser can open it, it is made into
-  // a JPEG of at most MAX_SIDE (quick to send). If not (e.g. iPhone HEIC on Android), the file is
-  // sent unchanged and the server converts it: every common photo type works.
-  function loadFile(file) {
+  // the phone's camera app (fallback when the live camera cannot open). If this browser can open the
+  // photo, it is made into a JPEG of at most MAX_SIDE. If not (e.g. HEIC), it is sent unchanged and
+  // the server converts it.
+  $('file').addEventListener('change', () => {
+    const file = $('file').files[0];
     if (!file) return;
-    showError($('camera-error'), '');
+    showText($('camera-error'), '');
     const sendAsIs = () => {
-      if (file.size > MAX_MB * 1024 * 1024) {
-        showError($('camera-error'), 'This photo is too large (more than ' + MAX_MB + ' MB). Please choose another one.');
+      if (file.size > maxMb * 1024 * 1024) {
+        showText($('camera-error'), 'This photo is too large (more than ' + maxMb + ' MB). Please take another one.');
         return;
       }
       selfie = file;
@@ -180,7 +215,6 @@
       $('shot-note').hidden = false;
       $('live-buttons').hidden = true;
       $('review-buttons').hidden = false;
-      $('retake').textContent = source === 'gallery' ? 'Choose another' : 'Retake';
     };
     const img = new Image();
     const url = URL.createObjectURL(file);
@@ -191,23 +225,6 @@
     };
     img.onerror = () => { URL.revokeObjectURL(url); sendAsIs(); };
     img.src = url;
-  }
-
-  // the phone's camera app (fallback when the live camera cannot open)
-  $('file').addEventListener('change', () => loadFile($('file').files[0]));
-
-  // a photo from the gallery: show it on the selfie screen, ready to send
-  $('gallery').addEventListener('change', () => {
-    const file = $('gallery').files[0];
-    if (!file) return;
-    stopCamera();
-    source = 'gallery';
-    show('camera');
-    resetShot();
-    $('live-buttons').hidden = true;
-    $('fallback').hidden = true;
-    showError($('camera-error'), '');
-    loadFile(file);
   });
 
   $('back').addEventListener('click', () => { stopCamera(); resetShot(); show('form'); });
@@ -224,12 +241,11 @@
       xhr.onload = () => {
         const data = xhr.response || {};
         if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
-        const detail = Array.isArray(data.detail) ? 'Please check the form and try again.' : data.detail;
-        reject(new Error(detail || 'Something went wrong. Please try again.'));
+        reject(new Error(typeof data.detail === 'string' ? data.detail : 'Something went wrong. Please try again.'));
       };
-      xhr.onerror = () => reject(new Error('No internet connection. Please try again.'));
-      xhr.ontimeout = () => reject(new Error('Sending took too long. Please try again.'));
-      xhr.timeout = 60000;
+      xhr.onerror = () => reject(new Error(OFFLINE + ' Your selfie is still here.'));
+      xhr.ontimeout = () => reject(new Error('The network is slow and sending took too long. Please try again, your selfie is still here.'));
+      xhr.timeout = 180000;
       xhr.send(form);
     });
   }
@@ -237,126 +253,204 @@
   function setProgress(fraction) {
     const pct = Math.round(fraction * 100);
     $('progress-bar').style.width = pct + '%';
-    $('progress-text').textContent = pct < 100 ? 'Sending your selfie… ' + pct + '%' : 'Saving your selfie…';
+    $('progress-text').textContent = 'Sending your selfie… ' + pct + '%';
   }
 
-  // the status line under "We got your selfie". Step 3 will call this with the server's real progress.
-  function setStatus(text, busy) {
-    const el = $('status');
-    el.textContent = text;
-    if (busy) {
-      const dots = document.createElement('span');
-      dots.className = 'dots';
-      el.appendChild(dots);
-    }
-  }
-
-  // "finding your photos": shown as soon as the selfie is fully sent, while the server matches
+  // shown as soon as the selfie is fully sent, while the server matches
   function showFinding() {
     if (!steps.done.hidden) return;
     if ($('shot-note').hidden) $('done-selfie').src = URL.createObjectURL(selfie);
     else $('done-selfie').removeAttribute('src'); // a photo type this phone cannot show
-    setStatus('Finding your photos', true);
     show('done');
   }
 
   $('send').addEventListener('click', async () => {
     if (!selfie) return;
-    showError($('camera-error'), '');
+    showText($('camera-error'), '');
     $('review-buttons').hidden = true;
     $('back').hidden = true;
     $('progress').hidden = false;
     setProgress(0);
     const form = new FormData();
-    form.append('consent', 'true');
+    form.append('name', $('name').value);
+    form.append('phone', $('phone').value);
+    form.append('consent', $('consent').checked ? 'true' : 'false');
+    form.append('marketing', $('marketing').checked ? 'true' : 'false');
     form.append('selfie', selfie, 'selfie.jpg');
     try {
       const data = await upload(form, (fraction) => {
         setProgress(fraction);
         if (fraction >= 1) showFinding();
       });
-      token = data.token;
-      showResults(data.photos || []);
+      selfie = null;
+      if (data.photos.length) showResults(data.photos); else show('none');
     } catch (e) {
       show('camera');                       // e.g. no face found: back to the selfie, with the reason
-      showError($('camera-error'), e.message);
-      $('review-buttons').hidden = false;   // Retake, or Send again if it was the connection
+      showText($('camera-error'), e.message);
+      $('review-buttons').hidden = false;   // Retake, or send again if it was the connection
     } finally {
       $('progress').hidden = true;
       $('back').hidden = false;
     }
   });
 
-  // ---------- 5. results ----------
+  // ---------- 5. gallery ----------
+  const many = (n) => n + (n === 1 ? ' photo' : ' photos');
+
   function updateCount() {
-    const boxes = [...$('grid').querySelectorAll('input')];
-    const n = boxes.filter((b) => b.checked).length;
-    $('selected-count').textContent = n + ' of ' + boxes.length + ' selected';
-    $('select-all').textContent = n === boxes.length ? 'Select none' : 'Select all';
-    $('save').disabled = n === 0;
+    const n = selected.size;
+    $('selected-count').textContent = n + ' of ' + photos.length + ' selected';
+    $('select-all').textContent = n === photos.length ? 'Select none' : 'Select all';
+    $('download').disabled = n === 0;
+    $('download').textContent = n === 0 ? 'Select photos to download'
+      : n === 1 ? 'Download 1 photo' : 'Download ' + n + ' photos (ZIP)';
+    showText($('results-notice'), '');
   }
 
-  function showResults(photos) {
-    if (!photos.length) { show('none'); return; }
-    $('results-title').textContent = photos.length === 1
-      ? 'We found 1 photo of you' : 'We found ' + photos.length + ' photos of you';
-    const grid = $('grid');
-    grid.replaceChildren();
-    photos.forEach((p, i) => {
-      const label = document.createElement('label');
-      label.className = 'pick';
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.value = p.id;
-      box.setAttribute('aria-label', 'Photo ' + (i + 1));
-      box.addEventListener('change', updateCount);
-      const tick = document.createElement('span');
-      tick.className = 'tick';
-      const img = document.createElement('img');
-      img.loading = 'lazy';
-      img.alt = '';
-      img.src = p.url;
-      label.append(box, tick, img);  // tick and img after the box: the CSS styles them by its state
-      grid.append(label);
+  // a thumbnail that does not arrive is asked for again after 1, 2 and 4 seconds, then with a tap
+  function loadThumb(img, tile, id) {
+    let tries = 0;
+    const src = api + '/photos/' + id + '/thumb';
+    img.addEventListener('load', () => tile.classList.remove('failed'));
+    img.addEventListener('error', () => {
+      if (tries < RETRIES) {
+        tries += 1;
+        setTimeout(() => { img.src = src + '?try=' + tries; }, 500 * 2 ** tries);
+      } else tile.classList.add('failed');
     });
-    showError($('results-error'), '');
-    updateCount();
+    tile.querySelector('.again').addEventListener('click', (e) => {
+      e.preventDefault();
+      tries = 0;
+      tile.classList.remove('failed');
+      img.src = src + '?try=' + Date.now();
+    });
+    img.src = src;
+  }
+
+  function addTile(id, number) {
+    const tile = document.createElement('div');
+    tile.className = 'pick';
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = selected.has(id);
+    box.dataset.id = id;
+    box.setAttribute('aria-label', 'Photo ' + number);
+    box.addEventListener('change', () => {
+      if (box.checked) selected.add(id); else selected.delete(id);
+      updateCount();
+    });
+    const tick = document.createElement('span');
+    tick.className = 'tick';
+    const img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    label.append(box, tick, img); // tick and img after the box: the CSS styles them by its state
+    const again = document.createElement('button');
+    again.type = 'button';
+    again.className = 'again';
+    again.textContent = 'Tap to load';
+    const one = document.createElement('a');
+    one.className = 'one';
+    one.href = api + '/photos/' + id + '/download';
+    one.setAttribute('aria-label', 'Download photo ' + number);
+    one.textContent = '\u2193';
+    tile.append(label, again, one);
+    $('grid').append(tile);
+    loadThumb(img, tile, id);
+  }
+
+  function showMore() {
+    photos.slice(shown, shown + PAGE).forEach((id, i) => addTile(id, shown + i + 1));
+    shown = Math.min(photos.length, shown + PAGE);
+    $('more').hidden = shown >= photos.length;
+    $('more').textContent = 'Show more photos (' + (photos.length - shown) + ')';
+  }
+
+  // the next page loads by itself when its button comes near the screen; the button also works
+  $('more').addEventListener('click', showMore);
+  if ('IntersectionObserver' in window) {
+    const near = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting) || $('more').hidden) return;
+      showMore();
+      near.unobserve($('more')); // observed again: still near the screen means one more page
+      near.observe($('more'));
+    }, { rootMargin: '300px' });
+    near.observe($('more'));
+  }
+
+  function showResults(ids) {
+    photos = ids;
+    shown = 0;
+    selected.clear();
+    $('grid').replaceChildren();
+    $('results-title').textContent = 'We found ' + many(photos.length) + ' of you';
+    showText($('results-error'), '');
     show('results');
+    showMore();
+    updateCount();
   }
 
   $('select-all').addEventListener('click', () => {
-    const boxes = [...$('grid').querySelectorAll('input')];
-    const all = boxes.every((b) => b.checked);
-    boxes.forEach((b) => { b.checked = !all; });
+    const all = selected.size === photos.length;
+    selected.clear();
+    if (!all) photos.forEach((id) => selected.add(id)); // also the ones not loaded yet
+    $('grid').querySelectorAll('input').forEach((box) => { box.checked = !all; });
     updateCount();
   });
 
-  $('save').addEventListener('click', async () => {
-    const ids = [...$('grid').querySelectorAll('input:checked')].map((b) => Number(b.value));
-    const button = $('save');
+  const size = (bytes) => (bytes < 1048576 ? Math.max(1, Math.round(bytes / 1024)) + ' KB'
+    : bytes < 1073741824 ? (bytes / 1048576).toFixed(1) + ' MB' : (bytes / 1073741824).toFixed(1) + ' GB');
+
+  $('download').addEventListener('click', async () => {
+    const button = $('download');
+    const ids = photos.filter((id) => selected.has(id));
     button.disabled = true;
-    button.textContent = 'Saving…';
-    showError($('results-error'), '');
+    button.textContent = 'Preparing…';
+    showText($('results-error'), '');
+    let notice = '';
     try {
-      const res = await fetch('/api/guest/' + encodeURIComponent(token) + '/selection', {
+      const info = await call('/selection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ photo_ids: ids }),
+        body: JSON.stringify({ photos: ids }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || 'Could not save. Please try again.');
-      $('saved-title').textContent = 'Saved ' + data.selected + (data.selected === 1 ? ' photo' : ' photos') + '!';
-      show('saved');
+      const there = info.selected - info.missing;
+      if (!there) throw new Error('These photos are not available right now. Please ask the studio.');
+      notice = 'Downloading ' + many(there) + ', ' + size(info.bytes) + '. Keep this page open.'
+        + (info.missing ? ' ' + many(info.missing) + ' not available right now.' : '');
+      // the answer is a file, so the phone downloads it and this page stays
+      location.href = ids.length === 1 ? api + '/photos/' + ids[0] + '/download' : api + '/download.zip';
     } catch (e) {
-      showError($('results-error'), e.message === 'Failed to fetch' ? 'No internet connection. Please try again.' : e.message);
+      if (e.status === 401) { ended(e.message); return; }
+      showText($('results-error'), e.message);
     } finally {
-      button.textContent = 'Save my selection';
       updateCount();
+      showText($('results-notice'), notice);
     }
   });
 
-  $('change').addEventListener('click', () => show('results'));
-  $('try-again').addEventListener('click', () => { show('camera'); startCamera(); });
+  function ended(message) {
+    photos = [];
+    selected.clear();
+    $('grid').replaceChildren();
+    show('form');
+    showText($('form-error'), message);
+  }
+
+  // name and phone are empty after a reload: then the form comes first
+  const another = () => { resetShot(); if (formProblem()) show('form'); else toCamera(); };
+  $('try-again').addEventListener('click', another);
+  $('new-selfie').addEventListener('click', another);
+
+  $('end').addEventListener('click', async () => {
+    try {
+      await call('/end', { method: 'POST' });
+      $('form').reset();
+      ended('');
+    } catch (e) { showText($('results-error'), e.message); }
+  });
 
   window.addEventListener('pagehide', stopCamera);
+  start();
 })();
