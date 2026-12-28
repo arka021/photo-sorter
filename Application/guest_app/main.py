@@ -13,12 +13,13 @@ Guest app: the page a guest opens after scanning the event's QR code.
 
 Every address below /photos, /selection and /download.zip checks the session AND that the photo
 is one of this guest's matches (security.guest_of and my_photos below). No file path is ever sent.
-The selfie is only held in memory while its face is measured; neither it nor its fingerprint is
-stored. Original photos are only read.
+The selfie is only held in memory while its face is measured. The fingerprint and a small picture of
+the face are kept until the guest is linked to a person (link_guests.py), at most GUEST_FACE_DAYS.
+Nothing about people, names or phone numbers is ever sent to a guest. Original photos are only read.
 
 Only these addresses exist: no admin pages, no API docs.
 Settings (Application/.env, loaded by db.py): GUEST_HOST, GUEST_PORT, STUDIO_NAME and, optionally,
-SELFIE_MAX_MB (12), GUEST_SESSION_HOURS (24), MATCH_THRESHOLD.
+SELFIE_MAX_MB (12), GUEST_SESSION_HOURS (24), MATCH_THRESHOLD, and those of link_guests.py.
 Any common photo is accepted (JPEG, iPhone HEIC, PNG, WEBP, AVIF, GIF, BMP, TIFF).
 
 Run (from Application/guest_app):
@@ -27,6 +28,7 @@ then open http://localhost:8000/event/test
 """
 
 import io
+import logging
 import os
 import re
 import threading
@@ -44,6 +46,7 @@ from starlette.formparsers import MultiPartParser
 
 import db  # adds ai/ to sys.path and loads .env (same settings as the ai/ scripts)
 import faces
+import link_guests
 import matcher
 import security
 
@@ -182,7 +185,8 @@ def event_page(slug: str):
 
 @app.get("/api/event/{slug}")
 def event_info(slug: str):
-    return {"event": find_event(slug)["name"], "studio": STUDIO_NAME, "maxMb": security.SELFIE_MAX_MB}
+    return {"event": find_event(slug)["name"], "studio": STUDIO_NAME, "maxMb": security.SELFIE_MAX_MB,
+            "faceDays": round(link_guests.FACE_DAYS, 1)}
 
 
 @app.post("/api/event/{slug}/selfie")
@@ -199,7 +203,7 @@ def receive_selfie(
 
     img = read_selfie(selfie)
     try:
-        embedding = faces.selfie_embedding(img)
+        embedding, picture = faces.selfie_face(img)
     except (faces.NoFaceError, faces.ManyFacesError) as e:
         raise HTTPException(422, str(e))
     finally:
@@ -214,31 +218,34 @@ def receive_selfie(
     values = {
         "event": event["id"], "name": name, "phone": phone, "offers": wants_offers,
         "hash": token_hash, "hours": security.SESSION_HOURS,
+        "face": [float(v) for v in embedding], "picture": picture, "days": link_guests.FACE_DAYS,
     }
-    # another selfie in the same browser with the same number: the same guest, with new matches
-    before = security.session(request, slug)
+    # The same phone number in the same event is the same guest: the row is updated and an older
+    # session ends. The photos are always those of the new selfie, so typing somebody else's number
+    # never shows that person's photos.
     with db.get_conn() as conn, conn.cursor() as cur:
-        if before and before["phone"] == phone:
-            guest_id = before["id"]
-            cur.execute(
-                "UPDATE guest_visitors SET name = %(name)s, consent_time = now(), marketing_consent = %(offers)s, "
-                "marketing_consent_time = CASE WHEN %(offers)s THEN now() END, token_hash = %(hash)s, "
-                "token_expires_at = now() + %(hours)s * interval '1 hour' WHERE id = %(id)s",
-                {**values, "id": guest_id},
-            )
-            cur.execute("DELETE FROM guest_matches WHERE guest_id = %s", (guest_id,))
-        else:
-            cur.execute(
-                "INSERT INTO guest_visitors (event_id, name, phone, consent_given, marketing_consent, "
-                "marketing_consent_time, token_hash, token_expires_at) VALUES (%(event)s, %(name)s, %(phone)s, TRUE, "
-                "%(offers)s, CASE WHEN %(offers)s THEN now() END, %(hash)s, now() + %(hours)s * interval '1 hour') "
-                "RETURNING id",
-                values,
-            )
-            guest_id = cur.fetchone()[0]
+        link_guests.forget_old_faces(cur)
+        cur.execute(
+            "INSERT INTO guest_visitors (event_id, name, phone, consent_given, marketing_consent, marketing_consent_time, "
+            "token_hash, token_expires_at, face_embedding, face_crop, face_until) VALUES (%(event)s, %(name)s, %(phone)s, "
+            "TRUE, %(offers)s, CASE WHEN %(offers)s THEN now() END, %(hash)s, now() + %(hours)s * interval '1 hour', "
+            "%(face)s, %(picture)s, now() + %(days)s * interval '1 day') "
+            "ON CONFLICT (event_id, phone) DO UPDATE SET name = EXCLUDED.name, consent_time = now(), updated_at = now(), "
+            "marketing_consent = EXCLUDED.marketing_consent, marketing_consent_time = EXCLUDED.marketing_consent_time, "
+            "token_hash = EXCLUDED.token_hash, token_expires_at = EXCLUDED.token_expires_at, "
+            "face_embedding = EXCLUDED.face_embedding, face_crop = EXCLUDED.face_crop, face_until = EXCLUDED.face_until "
+            "RETURNING id",
+            values,
+        )
+        guest_id = cur.fetchone()[0]
+        cur.execute("DELETE FROM guest_matches WHERE guest_id = %s", (guest_id,))
         if found:
             execute_values(cur, "INSERT INTO guest_matches (guest_id, photo_id, similarity) VALUES %s",
                            [(guest_id, pid, round(sim, 4)) for pid, sim in found])
+    try:
+        link_guests.link_guest(guest_id)
+    except Exception:  # noqa: BLE001 - the guest still gets the photos; the next import tries again
+        logging.exception("guest %s was not linked to a person", guest_id)
     security.set_session(response, request, slug, token)
     response.headers["Cache-Control"] = "no-store"
     return {"photos": [pid for pid, _ in found]}

@@ -71,6 +71,7 @@
       $('event-name').textContent = data.event;
       document.title = data.event + ' – ' + data.studio;
       maxMb = data.maxMb || maxMb;
+      if (data.faceDays) $('face-days').textContent = data.faceDays;
       $('to-camera').disabled = false;
     } catch (e) {
       showText($('form-error'), e.status ? e.message : 'Please check your internet connection and reload.');
