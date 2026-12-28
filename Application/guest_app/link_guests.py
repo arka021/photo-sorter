@@ -7,7 +7,9 @@ Link a guest (name, phone, selfie) to the matching person in the photos of the e
   and also when: two people are about as alike, you named the person yourself, another guest is
   linked to the person already, you rejected a link of this guest before, or this phone number is
   linked to somebody else;
-- no match: nothing now. Run as a script (a step of every import) it tries again.
+- no match: nothing now. Run as a script (a step of every import) it tries again;
+- guests from before this file have no face fingerprint, only their matched photos: the person who
+  is in most of those photos goes to the review, never "auto" (suggest_old).
 
 A name typed in the main app (people.guest_id is NULL) is never changed here.
 main.py calls link_guest() after each selfie. The face fingerprint and small face picture are
@@ -92,6 +94,29 @@ def _link(cur, guest_id):
     return "pending" if ask else None
 
 
+def suggest_old(cur, client_id):
+    """Guests without a fingerprint and without any link: ask about the person in most of their
+    matched photos (at least half). Two people in equally many: ask about both. Returns how many
+    guests now wait. The similarity is the best one of those photos: it was saved per photo."""
+    cur.execute(
+        """WITH old AS (
+             SELECT v.id, e.client_id, (SELECT count(*) FROM guest_matches m WHERE m.guest_id = v.id) AS photos
+             FROM guest_visitors v JOIN guest_events e ON e.id = v.event_id
+             WHERE v.name IS NOT NULL AND v.face_embedding IS NULL AND (%(client)s::int IS NULL OR e.client_id = %(client)s)
+               AND NOT EXISTS (SELECT 1 FROM guest_person_links l WHERE l.guest_id = v.id)),
+           seen AS (
+             SELECT old.id, f.person_cluster AS cluster, old.photos, count(DISTINCT m.photo_id) AS n, max(m.similarity) AS best
+             FROM old JOIN guest_matches m ON m.guest_id = old.id
+             JOIN photos p ON p.id = m.photo_id AND p.client_id = old.client_id
+             JOIN faces f ON f.photo_id = p.id WHERE f.person_cluster IS NOT NULL GROUP BY 1, 2, 3),
+           ranked AS (SELECT *, rank() OVER (PARTITION BY id ORDER BY n DESC) AS place,
+                             count(*) OVER (PARTITION BY id, n) AS equal FROM seen)
+           INSERT INTO guest_person_links (guest_id, cluster, similarity, status, reason)
+           SELECT id, cluster, best, 'pending', 'old' FROM ranked WHERE place = 1 AND equal <= 2 AND n * 2 >= photos
+           RETURNING guest_id""", {"client": client_id})
+    return len({r[0] for r in cur.fetchall()})
+
+
 def _forget_face(cur, guest_id):
     cur.execute("UPDATE guest_visitors SET face_embedding = NULL, face_crop = NULL, face_until = NULL WHERE id = %s",
                 (guest_id,))
@@ -117,6 +142,9 @@ def main():
             result[status] += 1
         if i % 20 == 0 or i == len(guests):
             print(f"  done {i}/{len(guests)} guests")
+    with db.get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (PEOPLE_LOCK,))
+        result["pending"] += suggest_old(cur, client_id)
     print(f"Finished. {result['auto']} linked, {result['pending']} waiting for your review.")
 
 
