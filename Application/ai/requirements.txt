@@ -5,8 +5,9 @@ Pillow>=11.0.0
 imagehash==4.3.1
 torch
 open-clip-torch
+# Intel graphics for "Sorting into folders" (fast_clip.py): same model, about 3x faster
+openvino>=2026.5
 facenet-pytorch
-imageio-ffmpeg
 # quality_check.py: blurry photos (OpenCV) and closed eyes (MediaPipe).
 # Use the "contrib" OpenCV because MediaPipe installs that one itself; adding
 # opencv-python or opencv-python-headless too would overwrite the same cv2 files.

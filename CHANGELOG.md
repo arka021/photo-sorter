@@ -2,6 +2,30 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.3.0] - 2026-12-28
+
+Backend in Go, faster sorting on Intel graphics, Reels and Infinite Zoom removed.
+
+### Backend rewritten in Go
+- `Application/backend/` is now a Go program (`main.go`, `internal/config`, `internal/api`) instead of Node.js +
+  Express. The API addresses, answers, `.env` settings, database and Python scripts stay the same.
+- New run commands: `cd Application/backend`, `go build -o photo-sorter.exe .`, then `.\photo-sorter.exe`.
+- Fixed: a photo could stay in its event folder and be in `Backup/` too, when the client folder was being updated
+  during the move; Restore then refused it. Moves and folder updates now wait for each other.
+
+### Faster "Sorting into folders"
+- The same CLIP model now runs on Intel graphics when there is one (`ai/fast_clip.py`, OpenVINO): 138 photos in
+  88 s instead of 283 s on an i3-1005G1. The first run converts the model once into `Data/models/clip/` (1.2 GB).
+  Without Intel graphics, or with `CLIP_DEVICE=torch` in `.env`, PyTorch is used as before.
+- After an update: `pip install -r requirements.txt` in the venv (new package: `openvino`).
+
+### Guest QR page
+- The commands to start the guest app and the tunnel show the right folder of this PC.
+
+### Removed: Reels and Infinite Zoom
+- The Reels and Infinite Zoom pages, the Make reel button, demo reels, favorite songs, and the music settings
+  (Jamendo key), with their API addresses and Python scripts. `imageio-ffmpeg` is no longer needed.
+
 ## [1.2.0] - 2026-12-26
 
 New folder layout (code, client photos and generated files apart), client folders that replace `sorted/` and

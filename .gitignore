@@ -15,7 +15,7 @@ Application/guest_app/secrets/
 Application/ai/venv/
 **/__pycache__/
 *.pyc
-Application/backend/node_modules/
+Application/backend/*.exe
 Application/frontend/node_modules/
 Application/frontend/dist/
 
@@ -65,3 +65,6 @@ node_modules/
 *.rw2
 # pictures that belong to the web app itself may go here
 !Application/frontend/public/**
+
+# written by old Intel graphics drivers (ai/fast_clip.py)
+kernel.errors.txt

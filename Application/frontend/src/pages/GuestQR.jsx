@@ -8,6 +8,7 @@ import Icon from '../components/Icon.jsx';
 
 export default function GuestQRPage() {
   const status = useApi('/api/guest/events');
+  const health = useApi('/api/health'); // where the project is on this PC
   const [slug, setSlug] = useState('');
   const [qr, setQr] = useState(null); // { link, image }
   const [making, setMaking] = useState(false);
@@ -16,6 +17,7 @@ export default function GuestQRPage() {
 
   const data = status.data;
   const events = data?.events || [];
+  const guestDir = `${health.data?.root || '<project folder>'}\\Application\\guest_app`;
 
   useEffect(() => {
     if (!slug && events.length) setSlug(events[0].slug);
@@ -76,8 +78,8 @@ export default function GuestQRPage() {
           </div>
           {(!data.guestApp.running || !data.tunnel) && (
             <div className="guest-help">
-              <b>Start what is missing</b> (PowerShell, in C:\Arka\Node\photo-sorter), keep the windows open, then press <i>Check again</i>:
-              {!data.guestApp.running && <pre>.\ai\venv\Scripts\python.exe guest_app\main.py</pre>}
+              <b>Start what is missing</b> (each line in its own PowerShell window), keep the windows open, then press <i>Check again</i>:
+              {!data.guestApp.running && <pre>{`cd "${guestDir}"; ..\\ai\\venv\\Scripts\\python.exe main.py`}</pre>}
               {!data.tunnel && <pre>cloudflared tunnel --url http://localhost:{new URL(data.guestApp.local).port}</pre>}
             </div>
           )}
@@ -85,7 +87,7 @@ export default function GuestQRPage() {
       )}
 
       {data && events.length === 0 && (
-        <div className="empty">No guest events yet (run db\guest_schema.sql to create the tables and the “test” event).</div>
+        <div className="empty">No guest events yet (run Application\database\guest_schema.sql to create the tables and the “test” event).</div>
       )}
 
       {events.length > 0 && (

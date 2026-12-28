@@ -35,8 +35,6 @@ export default function SettingsPage() {
 
       <AppearancePanel />
 
-      <MusicPanel />
-
       <RunAllPanel job={job} />
 
       <Loader state={health}>
@@ -177,48 +175,6 @@ function RunAllPanel({ job }) {
           {folder.trim() ? 'Sort this folder' : 'Run all steps'}
         </button>
       </div>
-    </div>
-  );
-}
-
-// the free Jamendo key, for royalty-free music in reels
-function MusicPanel() {
-  const status = useApi('/api/music/status');
-  const [key, setKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState(null);
-  useEffect(() => {
-    if (window.location.hash === '#music') document.getElementById('music')?.scrollIntoView();
-  }, []);
-  const save = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setMsg(null);
-    try {
-      await api('/api/settings/jamendo', { method: 'POST', body: { clientId: key } });
-      setMsg({ ok: true, text: key ? 'Saved. Royalty-free music is ready on the Reels page.' : 'Key removed.' });
-      setKey('');
-      status.reload();
-    } catch (err) {
-      setMsg({ ok: false, text: err.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="panel" id="music">
-      <h3>Music for reels</h3>
-      <p className="muted small">
-        Trending songs need nothing. For royalty-free music that goes into the video, make a free account at
-        {' '}<b>devportal.jamendo.com</b>, create an app, and paste its <b>Client ID</b> here.
-      </p>
-      <form className="step-extra" onSubmit={save}>
-        <span>{status.data?.jamendo ? <span className="badge green">Jamendo key saved</span> : <span className="badge grey">No Jamendo key</span>}</span>
-        <input type="text" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Jamendo Client ID" />
-        <button className="btn primary" disabled={busy || !key.trim()}>{busy ? 'Checking…' : 'Save'}</button>
-        {status.data?.jamendo && <button type="button" className="btn ghost" disabled={busy} onClick={(e) => { setKey(''); save(e); }}>Remove</button>}
-      </form>
-      {msg && <div className={msg.ok ? 'notice' : 'form-error'} style={{ marginTop: 10 }}>{msg.text}</div>}
     </div>
   );
 }

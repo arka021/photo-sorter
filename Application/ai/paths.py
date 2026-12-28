@@ -1,10 +1,10 @@
 """Every folder the Python scripts use, in one place (the web server has the same list in
-backend/config/paths.js).
+backend/internal/config/config.go).
 
     photo-sorter/
       Application/   code only: ai/, backend/, frontend/, guest_app/, database/, .env
       Clients/       photos only: one folder per client (events, People, Backup)
-      Data/          made by the app: previews, work copies, reels, models, database backups, ...
+      Data/          made by the app: previews, work copies, models, database backups, ...
 
 Clients/ and Data/ are never in Git. PHOTO_SORTER_DATA / PHOTO_SORTER_CLIENTS in .env can move them.
 """
@@ -27,7 +27,6 @@ CLIENTS_DIR = Path(os.getenv("PHOTO_SORTER_CLIENTS") or ROOT / "Clients").resolv
 
 PREVIEW_DIR = DATA_DIR / "previews"  # 512 px copies shown in the app
 WORK_DIR = DATA_DIR / "work"  # full-size JPG work copies of RAW / HEIC photos
-REELS_DIR = DATA_DIR / "reels"
 ALBUMS_DIR = DATA_DIR / "albums"
 MODELS_DIR = DATA_DIR / "models"
 GUEST_DIR = DATA_DIR / "guest"  # guest app: qr/ and selfies/

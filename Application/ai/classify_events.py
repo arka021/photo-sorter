@@ -32,8 +32,10 @@ Usage (from the ai folder, venv active):
 """
 
 import bisect
+import hashlib
 import json
 import os
+import zipfile
 from datetime import timedelta
 from pathlib import Path
 
@@ -43,6 +45,8 @@ import psycopg2
 import torch
 from PIL import Image
 
+import fast_clip
+from paths import MODELS_DIR
 from scan_exif import client_filter, load_config
 
 RULES_FILE = Path(__file__).resolve().parent / "folder_rules.json"
@@ -105,24 +109,83 @@ def open_for_clip(path):
 
 
 class FolderModel:
+    """CLIP: photos and folder descriptions as vectors. Photos go through Intel graphics when there
+    is one (fast_clip.py, same model), else PyTorch. The PyTorch model takes long to load, so it is
+    only loaded when needed: for new prompts in folder_rules.json, or to look at photos without
+    Intel graphics."""
+
     def __init__(self, rules):
         m = rules["model"]
-        self.key = f'{m["name"]}/{m["pretrained"]}'
+        self.name, self.pretrained = m["name"], m["pretrained"]
+        self.key = f"{self.name}/{self.pretrained}"
         torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms(m["name"], pretrained=m["pretrained"])
-        self.model.eval()
-        tokenizer = open_clip.get_tokenizer(m["name"])
-        self.scale = float(self.model.logit_scale.detach().exp())
+        cfg = open_clip.get_pretrained_cfg(self.name, self.pretrained) or {}
+        self.scale, self._torch, self._fast, self._looked = None, None, None, False
+        # the same preparation of a photo as create_model_and_transforms() makes
+        size = open_clip.get_model_config(self.name)["vision_cfg"]["image_size"]
+        self.preprocess = open_clip.image_transform(
+            size, is_train=False, mean=cfg.get("mean"), std=cfg.get("std"),
+            interpolation=cfg.get("interpolation"), resize_mode=cfg.get("resize_mode"),
+        )
+        texts = [("main", [p for _, p in rules["mains"]])]
+        texts += [(main, [p for _, p in subs]) for main, subs in rules["subs"].items()]
+        vecs = self._descriptions(texts)
+        self.main_text = vecs[0]
+        self.sub_text = {main: v for (main, _), v in zip(texts[1:], vecs[1:])}
+
+    def torch_model(self):
+        if self._torch is None:
+            print(f"Loading {self.name} ...", flush=True)
+            self._torch = open_clip.create_model(self.name, pretrained=self.pretrained).eval()
+        return self._torch
+
+    def _descriptions(self, texts):
+        """One array per (name, [prompts of a folder, ...]); kept in Data/models/clip/ until the
+        prompts or the model change."""
+        ident = json.dumps([self.key, open_clip.__version__, texts], ensure_ascii=False)
+        file = MODELS_DIR / "clip" / f"prompts-{hashlib.sha256(ident.encode()).hexdigest()[:16]}.npz"
+        try:
+            with np.load(file) as z:
+                self.scale = float(z["scale"])
+                return [z[f"t{i}"] for i in range(len(texts))]
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            pass  # not there yet, or damaged: made again
+        model = self.torch_model()
+        tokenizer = open_clip.get_tokenizer(self.name)
+        self.scale = float(model.logit_scale.detach().exp())
 
         def describe(prompts):
             with torch.no_grad():
-                f = self.model.encode_text(tokenizer(prompts))
+                f = model.encode_text(tokenizer(prompts))
                 f = f / f.norm(dim=-1, keepdim=True)
                 f = f.mean(dim=0)          # several prompts: their average describes the folder
                 return (f / f.norm()).numpy()
 
-        self.main_text = np.stack([describe(p) for _, p in rules["mains"]])
-        self.sub_text = {m: np.stack([describe(p) for _, p in subs]) for m, subs in rules["subs"].items()}
+        out = [np.stack([describe(p) for p in folders]) for _, folders in texts]
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for old in file.parent.glob("prompts-*.npz"):
+            old.unlink(missing_ok=True)
+        np.savez(file, scale=self.scale, **{f"t{i}": v for i, v in enumerate(out)})
+        return out
+
+    def _encode(self, images):
+        """CLIP vectors (length 1) of prepared photos."""
+        if not self._looked:  # the first photos of this run
+            self._looked = True
+            self._fast = fast_clip.load(self.key) or fast_clip.build(self.key, lambda: self.torch_model().visual)
+            print("  using Intel graphics" if self._fast else "  using the processor", flush=True)
+        batch = torch.stack(images)
+        f = None
+        if self._fast:
+            try:
+                f = self._fast(batch.numpy())
+            except Exception as e:  # noqa: BLE001 - go on with PyTorch
+                print(f"  Intel graphics stopped working ({e}), using the processor", flush=True)
+                self._fast = None
+        if f is None:
+            with torch.no_grad():
+                f = self.torch_model().encode_image(batch).numpy()
+        return f / np.linalg.norm(f, axis=-1, keepdims=True)
 
     def embed(self, paths, on_batch=None):
         """CLIP vector per photo (None if it cannot be opened)."""
@@ -136,10 +199,7 @@ class FolderModel:
                 except Exception as e:  # noqa: BLE001 - a broken picture must not stop the run
                     print(f"  could not open {p}: {e}")
             if images:
-                with torch.no_grad():
-                    f = self.model.encode_image(torch.stack(images))
-                    f = (f / f.norm(dim=-1, keepdim=True)).numpy()
-                for j, v in zip(idx, f):
+                for j, v in zip(idx, self._encode(images)):
                     out[j] = v
             if on_batch:
                 on_batch(min(i + BATCH, len(paths)), len(paths))
@@ -471,7 +531,6 @@ def main():
     only = client_filter()
     rules = load_rules()
     decider = Decider(rules)
-    print(f"Loading {rules['model']['name']} ...", flush=True)
     model = FolderModel(rules)
 
     conn = psycopg2.connect(**load_config())

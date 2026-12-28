@@ -7,7 +7,7 @@ finds **duplicates**, **blurry photos** and **closed eyes**, picks the
 ```
 photo-sorter/
   Application/          the code (this is what goes to GitHub)
-    backend/            Node.js + Express API: config, models, controllers, routes, services, server.js
+    backend/            Go API: main.go, internal/config (folders, .env), internal/api (routes and handlers)
     frontend/           React (Vite): src/pages, src/components, src/api.js
     ai/                 Python pipeline (EXIF, previews, duplicates, events, labels, faces, people, blur and eyes,
                         best photos, client folders)
@@ -19,8 +19,8 @@ photo-sorter/
       Biday/, Gaye Holud/, Wedding/, Unsorted/, ...   one folder per event that has photos
       People/<name>/                                   hard links: no extra space
       Backup/Similar/, Backup/Duplicate/, Backup/Blur/
-  Data/                 generated files, never in Git: previews, work copies, models, reels, albums,
-                        templates, favorites, guest selfies and QR codes, database backups (db-backups/)
+  Data/                 generated files, never in Git: previews, work copies, models, albums,
+                        guest selfies and QR codes, database backups (db-backups/)
 ```
 
 The original photos (the folder you import, a memory card on D:, ...) are only read, never moved or deleted.
@@ -51,10 +51,11 @@ The original photos (the folder you import, a memory card on D:, ...) are only r
    npm install
    npm run build
    cd ../backend
-   npm install
-   npm start
+   go build -o photo-sorter.exe .
+   .\photo-sorter.exe
    ```
 
+   The server needs [Go](https://go.dev/dl/) 1.27 or newer to build; Node.js is only needed to build the page.
    The database is started from `Application/` (`cd Application`, then `docker compose up -d`).
    Guest selfie app: `cd Application/guest_app`, then `../ai/venv/Scripts/python.exe main.py`.
 
@@ -132,35 +133,6 @@ the photo by hand. **Add photos** and **Remove** change the group; **Collect aga
 - Deleting a client deletes its albums in the app, but not the exported folders.
 - Indian scripts in the PDF title can look wrong (letters are not joined); English names are fine.
 
-### Reels
-
-**Reels** (left menu) makes a vertical 1080×1920 video from one folder (or one person). No music is kept on this PC;
-the song list comes from the internet:
-
-- **Trending songs**: Apple Music's most-played chart (India by default, other countries too) and search for any song.
-- **Royalty-free**: Creative Commons music via Openverse (no key needed), or Jamendo directly with a free
-  Client ID in Settings → Music for reels (adds "popular this week").
-
-Listen, **★ Shortlist** songs and **Copy list for customer** to send the list. Pick a client, a folder, a length
-(15–60 s) and **Use for reel** on a song, then **Make reel**. The reel opens in a **preview** where the song plays
-along with the video. **The downloaded video has no sound**: add the song in Instagram when posting (steps shown).
-Videos are saved in `Data/reels/<client>/` (the chosen song is remembered in a `.json` next to each video).
-Each folder page also has a **Make reel** button. `ai/make_reel.py` does the work; ffmpeg comes from the
-`imageio-ffmpeg` package (in `requirements.txt`).
-
-**Demo reels**: on the Reels page, **Upload a demo reel** (a sample the customer likes). `ai/analyze_template.py`
-finds its shots and the exact moments it cuts, and keeps its sound for the preview (`Data/templates/<id>/`).
-**Use this style** makes the customer's reel with their photos: the same number of shots, cut at the same
-moments, the same length. Text, stickers and colour filters of the demo are not copied.
-
-**Choose photos** (Make a reel) opens the editor before the video is made: one place per photo, with its time on
-screen. **Change** puts another photo of the client there, or a newly uploaded one (`Data/reel-uploads/`); ‹ › move a
-photo. The **live preview** plays the reel in the browser at once, with the song, so every change can be checked;
-then **Make video**.
-
-**♥ Favorites** (Find music): **♥ Save song** on a demo reel copies its song into `Data/favorites/`; rename or delete it
-there, and **Use for reel** with **Put this song into the video**.
-
 The Python scripts take `--client <id>` to work on one client only (the web app's import uses this),
 so importing a new client never touches the others.
 
@@ -169,7 +141,7 @@ so importing a new client never touches the others.
 Run these in two terminals, then open http://localhost:5173 (hot reload; `/api` is proxied to port 3000):
 
 ```
-cd Application/backend && npm run dev
+cd Application/backend && go run .
 cd Application/frontend && npm run dev
 ```
 

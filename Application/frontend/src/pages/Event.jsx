@@ -43,11 +43,6 @@ export default function EventPage() {
                 {e.hidden > 0 && <> · <Link to={`/client/${e.client_id}?tab=blurry`}><u>{fmtNum(e.hidden)} blurry not shown</u></Link></>}
               </p>
             </div>
-            {e.label && (
-              <Link className="btn primary big" to={`/reels?client=${e.client_id}&label=${encodeURIComponent(e.label)}`}>
-                <Icon name="film" size={17} /> Make reel
-              </Link>
-            )}
           </div>
           {draft !== null && (
             <form className="label-editor" onSubmit={(ev) => { ev.preventDefault(); save(draft); }}>
