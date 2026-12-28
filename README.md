@@ -136,6 +136,24 @@ the photo by hand. **Add photos** and **Remove** change the group; **Collect aga
 The Python scripts take `--client <id>` to work on one client only (the web app's import uses this),
 so importing a new client never touches the others.
 
+### Guest photos (QR code)
+
+A guest scans the event's QR code, enters name and phone number, agrees to the photo search, takes a selfie and
+downloads their own photos: one by one, or the selected ones as a ZIP, original files.
+
+1. **Guest QR** (left menu): **Make QR code** for a client. One client = one event; guests only find photos of that client.
+2. Start the guest app and the tunnel (the page shows the commands), then show, print or download the code.
+   A quick tunnel gets a new address at every start, so make the printed code after starting it.
+
+- Every thumbnail and download is checked on the server: a guest only gets photos matched to their own selfie. The
+  session is a random key in a cookie and ends after 24 hours; the database only has its hash.
+- The selfie is kept in memory while the face is measured, never written to disk. Name, phone, both consents, their
+  time and the matched photos are stored (`guest_visitors`, `guest_matches`).
+- Offers are a separate box, off by default: only contact guests with `marketing_consent = true`.
+- Limits: 30 selfies per internet address and 5 searches per phone number in 10 minutes, 12 MB per selfie.
+- Phone numbers are not verified (no SMS code), and a selfie can be a picture of somebody else.
+- RAW photos are given as the original RAW file, which many phones cannot open.
+
 ### Developing the React app
 
 Run these in two terminals, then open http://localhost:5173 (hot reload; `/api` is proxied to port 3000):
@@ -156,3 +174,8 @@ cd Application/frontend && npm run dev
 | `PYTHON` | `Application/ai/venv` Python | web, to run pipeline steps |
 | `PHOTO_SORTER_CLIENTS` | `Clients/` next to `Application/` | pipeline, web: where client folders are built |
 | `PHOTO_SORTER_DATA` | `Data/` next to `Application/` | pipeline, web, guest app: generated files |
+| `STUDIO_NAME` | `Photo Studio` | guest app: shown to guests and on the QR code |
+| `GUEST_PORT` | `8000` | guest app, web |
+| `GUEST_SESSION_HOURS` | `24` | guest app: how long a guest can open their photos |
+| `SELFIE_MAX_MB` | `12` | guest app |
+| `MATCH_THRESHOLD` | `0.72` | guest app: how alike a face must be (higher = stricter) |

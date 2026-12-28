@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Guest photos
+- Guests enter name and phone number, agree to the photo search (offers are a separate, optional box), and download
+  their photos: one, or the selected ones as a ZIP, original files.
+- A selfie is only compared with photos of the event's client, and every match is shown (no 300 photo limit).
+- Every thumbnail and download is checked on the server. Sessions end after 24 hours; the selfie is never written to disk.
+- **Make QR code** for a client on the Guest QR page. The app sets up the guest tables by itself.
+- "Upload from gallery" was removed from the guest page, so a selfie is taken on the spot.
+- More photos per guest: match limit 0.80 -> 0.72, and faces from 28 px are found (was 40). For photos imported
+  before: `python scan_faces.py --redo`, then `cluster_faces.py`, `quality_check.py` and `client_folders.py`.
+
 ## [1.3.0] - 2026-12-28
 
 Backend in Go, faster sorting on Intel graphics, Reels and Infinite Zoom removed.
