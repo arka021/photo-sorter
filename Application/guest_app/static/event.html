@@ -1,7 +1,7 @@
 <!doctype html>
 <!--
   Guest page: opened from the event's QR code at /event/<slug> (served by main.py).
-  Steps on one page: 1. name, phone, consent  2. front camera + selfie  3. "please wait"
+  Steps on one page: 1. name, phone, consent  2. selfie, or a photo from the gallery  3. "please wait"
   4. gallery: select and download. Behaviour is in event.js, the look in event.css.
 -->
 <html lang="en">
@@ -10,7 +10,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Find your photos</title>
-  <link rel="stylesheet" href="/static/event.css">
+  <link rel="stylesheet" href="/static/event.css?v=2">
 </head>
 <body>
   <main class="card">
@@ -22,7 +22,7 @@
 
     <!-- step 1: who the guest is, and consent -->
     <section id="step-form">
-      <p class="intro">Take one selfie and we will find your photos from this event.</p>
+      <p class="intro">Take a selfie, or choose a photo of yourself, and we will find your photos from this event.</p>
       <form id="form" novalidate>
         <label for="name">Your name</label>
         <input type="text" id="name" autocomplete="name" maxlength="100" required>
@@ -35,7 +35,7 @@
 
         <label class="consent">
           <input id="consent" type="checkbox">
-          <span>I agree that my selfie is used to find my photos. It is deleted right after the search.</span>
+          <span>I agree that my selfie or photo is used to find my photos. It is deleted right after the search.</span>
         </label>
         <label class="consent optional">
           <input id="marketing" type="checkbox">
@@ -49,7 +49,7 @@
 
     <!-- step 2: selfie -->
     <section id="step-camera" hidden>
-      <p class="intro">Only you in the picture. Look at the camera, no sunglasses.</p>
+      <p class="intro">Only you in the picture. Face clearly visible, no sunglasses.</p>
       <div class="viewer">
         <video id="video" autoplay playsinline muted></video>
         <img id="shot" alt="Your selfie" hidden>
@@ -61,7 +61,7 @@
         <button type="button" id="take" class="primary" disabled>Take selfie</button>
       </div>
       <div class="buttons" id="review-buttons" hidden>
-        <button type="button" id="retake">Retake</button>
+        <button type="button" id="retake">Change photo</button>
         <button type="button" id="send" class="primary">Find my photos</button>
       </div>
 
@@ -76,6 +76,13 @@
         Use the phone camera instead
         <input type="file" id="file" accept="image/*,.heic,.heif,.avif" capture="user">
       </label>
+
+      <!-- a photo that is already on the phone; hidden while a photo is ready to send -->
+      <div id="gallery-choice">
+        <p class="or">or</p>
+        <button type="button" id="choose">Choose from gallery</button>
+        <input type="file" id="gallery" accept="image/*,.heic,.heif,.avif" hidden>
+      </div>
       <button type="button" class="link" id="back">Back</button>
     </section>
 
@@ -118,6 +125,6 @@
     </section>
   </main>
 
-  <script src="/static/event.js"></script>
+  <script src="/static/event.js?v=2"></script>
 </body>
 </html>

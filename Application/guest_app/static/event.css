@@ -91,6 +91,9 @@ button.link { background: none; border: 0; color: var(--accent); min-height: 40p
 }
 .fallback input { display: block; margin: 10px auto 0; font-size: 14px; }
 
+.or { text-align: center; color: var(--muted); margin: 12px 0; font-size: 15px; }
+#gallery-choice button { width: 100%; margin-top: 0; }
+
 /* upload progress (real: from the browser's upload events) */
 .progress { margin-top: 18px; text-align: center; }
 .progress-track { height: 10px; border-radius: 99px; background: var(--bg); overflow: hidden; }

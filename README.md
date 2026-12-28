@@ -138,7 +138,8 @@ so importing a new client never touches the others.
 
 ### Guest photos (QR code)
 
-A guest scans the event's QR code, enters name and phone number, agrees to the photo search, takes a selfie and
+A guest scans the event's QR code, enters name and phone number, agrees to the photo search, takes a selfie (or chooses a
+photo from the gallery) and
 downloads their own photos: one by one, or the selected ones as a ZIP, original files.
 
 1. **Guest QR** (left menu): **Make QR code** for a client. One client = one event; guests only find photos of that client.

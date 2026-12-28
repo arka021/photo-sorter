@@ -1,7 +1,8 @@
 // Guest page behaviour (plain JavaScript, no libraries).
 //  1. read the event and studio name; if this browser still has a session, go straight to its photos
 //  2. name, phone and consent are checked (the server checks them again)
-//  3. front camera (getUserMedia, facingMode "user"), take a selfie, retake or send
+//  3. front camera (getUserMedia, facingMode "user"), take a selfie, change it or send;
+//     or choose a photo from the phone's gallery
 //  4. send it; the server answers with the numbers of the guest's photos and a session cookie
 //     (HttpOnly: this script cannot read it)
 //  5. gallery: thumbnails come PAGE at a time while scrolling; tap to select, download one photo
@@ -125,12 +126,14 @@
         video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 1280 } },
         audio: false,
       });
-      if (steps.camera.hidden) { stopCamera(); return; } // the guest went back while it started
+      // the guest went back, or chose a photo from the gallery, while it started
+      if (steps.camera.hidden || selfie) { stopCamera(); return; }
       const video = $('video');
       video.srcObject = stream;
       await video.play().catch(() => {});
       $('take').disabled = false;
     } catch (err) {
+      if (selfie) return; // a gallery photo was chosen meanwhile: the camera is not needed
       const why = {
         NotAllowedError: 'Camera access was blocked. Please allow the camera for this page and try again.',
         NotFoundError: 'No camera was found on this device.',
@@ -160,6 +163,18 @@
     $('video').hidden = false;
     $('live-buttons').hidden = false;
     $('review-buttons').hidden = true;
+    $('gallery-choice').hidden = false;
+  }
+
+  // a photo is ready: only "Change photo" and "Find my photos" are left
+  function readyToSend() {
+    stopCamera();
+    showText($('camera-error'), '');
+    $('video').hidden = true;
+    $('live-buttons').hidden = true;
+    $('fallback').hidden = true;
+    $('gallery-choice').hidden = true;
+    $('review-buttons').hidden = false;
   }
 
   // draw an image or the video on a canvas, no bigger than MAX_SIDE, and make a JPEG of it
@@ -178,43 +193,37 @@
     $('shot').onload = () => URL.revokeObjectURL(url);
     $('shot').src = url;
     $('shot').hidden = false;
-    $('video').hidden = true;
-    $('live-buttons').hidden = true;
-    $('review-buttons').hidden = false;
+    $('shot-note').hidden = true;
+    readyToSend();
   }
 
   $('take').addEventListener('click', async () => {
     const video = $('video');
     if (!video.videoWidth) return;
     const blob = await toJpeg(video, video.videoWidth, video.videoHeight);
-    stopCamera();
     if (blob) review(blob);
   });
 
-  $('retake').addEventListener('click', () => {
-    showText($('camera-error'), '');
-    if ($('fallback').hidden) startCamera();
-    else { resetShot(); $('live-buttons').hidden = true; $('file').value = ''; $('file').click(); }
-  });
+  $('retake').addEventListener('click', startCamera); // camera and gallery are offered again
+  $('choose').addEventListener('click', () => $('gallery').click());
 
-  // the phone's camera app (fallback when the live camera cannot open). If this browser can open the
+  // a photo from the gallery, or from the phone's camera app (when the live camera cannot open). If this browser can open the
   // photo, it is made into a JPEG of at most MAX_SIDE. If not (e.g. HEIC), it is sent unchanged and
   // the server converts it.
-  $('file').addEventListener('change', () => {
-    const file = $('file').files[0];
+  function usePhoto(e) {
+    const file = e.target.files[0];
     if (!file) return;
+    e.target.value = ''; // so choosing the same photo again is noticed too
     showText($('camera-error'), '');
     const sendAsIs = () => {
       if (file.size > maxMb * 1024 * 1024) {
-        showText($('camera-error'), 'This photo is too large (more than ' + maxMb + ' MB). Please take another one.');
+        showText($('camera-error'), 'This photo is too large (more than ' + maxMb + ' MB). Please use another one.');
         return;
       }
       selfie = file;
       $('shot').hidden = true;
-      $('video').hidden = true;
       $('shot-note').hidden = false;
-      $('live-buttons').hidden = true;
-      $('review-buttons').hidden = false;
+      readyToSend();
     };
     const img = new Image();
     const url = URL.createObjectURL(file);
@@ -225,7 +234,9 @@
     };
     img.onerror = () => { URL.revokeObjectURL(url); sendAsIs(); };
     img.src = url;
-  });
+  }
+  $('file').addEventListener('change', usePhoto);
+  $('gallery').addEventListener('change', usePhoto);
 
   $('back').addEventListener('click', () => { stopCamera(); resetShot(); show('form'); });
 
