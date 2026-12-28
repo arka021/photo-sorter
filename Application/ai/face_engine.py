@@ -21,7 +21,7 @@ from facenet_pytorch import MTCNN, InceptionResnetV1
 from PIL import Image, ImageOps
 
 WORK_SIZE = 1600   # longest side of the image faces are found in
-MIN_FACE = 40      # smallest face side to keep, in WORK_SIZE pixels
+MIN_FACE = 28      # smallest face side to keep, in WORK_SIZE pixels (40 missed people at the back of groups)
 MIN_PROB = 0.95    # detector confidence needed to keep a face
 
 # similarity bands used by the web app's search (web/server.js has the same numbers)

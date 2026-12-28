@@ -11,8 +11,9 @@ How it works:
   3. each photo gets the score of its best-matching face; photos at or above
      MATCH_THRESHOLD are returned, best first, at most MATCH_MAX_PHOTOS.
 
-MATCH_THRESHOLD (in .env, default 0.80): on real photos of this library, faces of the same
-person scored 0.81 and higher, look-alike strangers up to 0.77 (see ai/face_engine.py).
+MATCH_THRESHOLD (in .env, default 0.72): the same person seen from the side or small in a group
+photo often scores only 0.72-0.80. Strangers scored up to 0.73 (one of 66 matches on 138 test
+photos), so going lower brings in more of them.
 Higher = fewer wrong photos but more missed ones; lower = the opposite.
 """
 
@@ -23,7 +24,7 @@ import numpy as np
 
 import db
 
-THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.80"))
+THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.72"))
 MAX_PHOTOS = int(os.getenv("MATCH_MAX_PHOTOS", "300"))
 
 _cache = {"key": None, "photo_ids": None, "vectors": None}
