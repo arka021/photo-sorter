@@ -2,7 +2,9 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-28
+
+Guests are linked to the people in the photos, with a review page. Search in People.
 
 ### Guests in the People section
 - A guest's selfie is compared with the people of that event. A clear match gives the person the guest's name; an
