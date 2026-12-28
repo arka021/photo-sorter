@@ -14,6 +14,12 @@ Versions follow [Semantic Versioning](https://semver.org).
 - More photos per guest: match limit 0.80 -> 0.72, and faces from 28 px are found (was 40). For photos imported
   before: `python scan_faces.py --redo`, then `cluster_faces.py`, `quality_check.py` and `client_folders.py`.
 
+### Sorting
+- Similar photos without a capture time (WhatsApp removes it) are found: the same scene shot again is one group.
+  Before, only near-identical copies were. For photos imported before: run **Picking the best photos** in Settings.
+- A photo of another kind between wedding photos goes to `marriage/others`, unless both its own scores and
+  the photos around it point to the same sub-folder. Before, its own scores alone could put it in `biday`.
+
 ## [1.3.0] - 2026-12-28
 
 Backend in Go, faster sorting on Intel graphics, Reels and Infinite Zoom removed.

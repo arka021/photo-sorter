@@ -262,7 +262,8 @@ class Decider:
         - a main folder with "needs_clear_evidence" (marriage) is not given to a photo when most
           of its neighbours are clearly something else: it goes to unsorted instead
         - an event folder with "absorbs" (birthday absorbs party, family, food, ...) takes in a
-          photo of one of those general kinds when most of its neighbours are that event"""
+          photo of one of those general kinds when most of its neighbours are that event; it only
+          gets a sub-folder that both its own scores and most of them point to, else <main>/others"""
         nb = self.rules.get("neighbours", {})
         weight = float(nb.get("weight", 0))
         own = [self.decide(p) for p in probs]
@@ -337,10 +338,16 @@ class Decider:
             if event != mine and mine in absorbers[event] and v[top] >= majority:
                 sub = None
                 if event in self.sub_cols:
+                    # This photo does not look like the event itself, so its own sub-folder scores
+                    # alone say little (a photo of a car would get "biday"): most neighbours must
+                    # be in that same sub-folder too.
                     at, names = self.sub_cols[event]
                     sp = probs[i][at:at + len(names)]
                     j = int(np.argmax(sp))
-                    sub = names[j] if sp[j] >= self.limits["sub_min_confidence"] else self.rules["others"]
+                    near = [decided[o][1] for o in order[lo:hi] if o != i and decided[o][0] == event]
+                    sure = (sp[j] >= self.limits["sub_min_confidence"]
+                            and near.count(names[j]) >= majority * len(near))
+                    sub = names[j] if sure else self.rules["others"]
                 out[i] = (event, sub, decided[i][2])
         return out
 
