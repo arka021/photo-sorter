@@ -107,7 +107,7 @@ run **Checking blur and eyes** in Settings. The eye model (4 MB) is downloaded t
 The **Similar** tab on a client's page groups burst shots and marks one **Best photo** in each group.
 
 - Photos are grouped when they look alike **and** were taken at most 5 seconds apart. Photos without a capture time
-  are only grouped if they are in the same duplicate group.
+  (WhatsApp removes it) are grouped when the pictures are almost the same: `CLIP_SAME` and `CLIP_AND_PHASH`.
 - The score (0 to 100) compares photos inside one group: sharpness 60 (on faces if there are any), open eyes 25,
   exposure 15.
 - **Make best** picks another photo. Your choice is kept when the photos are grouped again; **Use score instead** drops it.

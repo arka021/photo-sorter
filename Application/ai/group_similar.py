@@ -4,8 +4,9 @@ Only the database is written: photos are never moved, changed or deleted.
 
 Which photos belong together:
 - taken at most BURST_SECONDS apart AND looking alike (phash from analyze_photos.py)
-- photos without a capture time can't be checked like that, so for them the groups
-  of find_duplicates.py are used (exact copies and near-identical photos)
+- photos without a capture time (WhatsApp removes it) can't be checked like that. For them:
+  the groups of find_duplicates.py (exact copies and near-identical photos), and photos whose
+  picture fingerprint (clip_embedding from classify_events.py) is nearly the same
 
 The best photo has the highest best_score (0 to 100), made of three parts:
 - sharpness 60: blur_score from quality_check.py, compared with the sharpest of the group
@@ -37,6 +38,10 @@ from paths import SCHEMA  # Application/database/schema.sql
 BURST_SECONDS = 5     # longest pause between two shots of one burst
 SIMILAR = 16          # phash distance (0 = identical, unrelated photos are usually 20+).
                       # Looser than find_duplicates.py, because people move during a burst.
+# Without a capture time only the pictures can tell, so these are strict. Measured on 138 WhatsApp
+# photos: the same scene shot again has 0.96+, the same room from another side 0.92 to 0.956.
+CLIP_SAME = 0.96      # picture fingerprints this alike are enough on their own
+CLIP_AND_PHASH = 0.90 # this alike is enough if the phash distance is at most SIMILAR too
 WEIGHTS = {"sharp": 60, "eyes": 25, "exposure": 15}
 EYES_OPEN = 0.3       # blink score up to here = open (full points)
 EYES_CLOSED = 0.6     # from here = closed (no points)
@@ -49,6 +54,26 @@ def exposure(preview_path) -> float:
     tone = float(np.interp(gray.mean(), [20, 80, 175, 240], [0, 1, 1, 0]))
     lost = float((gray >= 252).mean() + (gray <= 3).mean())  # pure white or black: no detail left
     return max(0.0, tone - min(0.5, lost))
+
+
+def undated_pairs(photos, hashes, at_once=500):
+    """Pairs (i, j) that look like the same scene, where at least one has no capture time."""
+    has = [i for i, p in enumerate(photos) if p["clip"]]
+    if not any(photos[i]["taken_at"] is None for i in has):
+        return
+    models = {photos[i]["clip_model"] for i in has}  # fingerprints of two models can't be compared
+    for model in models:
+        idx = [i for i in has if photos[i]["clip_model"] == model]
+        vectors = np.array([photos[i]["clip"] for i in idx], dtype=np.float32)
+        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+        undated = [k for k, i in enumerate(idx) if photos[i]["taken_at"] is None]
+        for start in range(0, len(undated), at_once):  # in parts: little memory, also for 10,000 photos
+            part = undated[start:start + at_once]
+            alike = vectors[part] @ vectors.T
+            for row, other in zip(*np.nonzero(alike >= CLIP_AND_PHASH)):
+                i, j = idx[part[row]], idx[other]
+                if i != j and (alike[row, other] >= CLIP_SAME or hashes[i] - hashes[j] <= SIMILAR):
+                    yield i, j
 
 
 def find_groups(photos, duplicate_groups):
@@ -70,6 +95,8 @@ def find_groups(photos, duplicate_groups):
         undated = [i for i in members if not photos[i]["taken_at"]]
         for i in undated:
             uf.union(members[0], i)
+    for i, j in undated_pairs(photos, hashes):
+        uf.union(i, j)
 
     groups = defaultdict(list)
     for i, p in enumerate(photos):
@@ -118,14 +145,16 @@ def main():
             cur.execute(
                 """
                 SELECT p.id, p.client_id, p.taken_at, p.phash, p.preview_path, p.blur_score, p.blur_source,
-                       p.exposure_score, max(greatest(f.blink_left, f.blink_right))
+                       p.exposure_score, max(greatest(f.blink_left, f.blink_right)),
+                       p.clip_embedding, p.clip_model
                 FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
                 WHERE p.phash IS NOT NULL AND (%(client)s::int IS NULL OR p.client_id = %(client)s)
                 GROUP BY p.id ORDER BY p.taken_at NULLS LAST, p.id
                 """,
                 {"client": client_id},
             )
-            names = ("id", "client", "taken_at", "phash", "preview", "blur", "blur_source", "exposure", "blink")
+            names = ("id", "client", "taken_at", "phash", "preview", "blur", "blur_source", "exposure", "blink",
+                     "clip", "clip_model")
             photos = [dict(zip(names, row)) for row in cur.fetchall()]
             print(f"Looking for similar photos in {len(photos)} photos")
             if photos and all(p["blur"] is None for p in photos):

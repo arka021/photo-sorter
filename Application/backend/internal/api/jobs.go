@@ -52,7 +52,7 @@ var steps = []step{
 	{ID: "faces", Script: "scan_faces.py", Title: "Finding faces", Detail: "Find clear faces in the 1600 px work copy of each photo, never the original (MTCNN, 95% sure or more) and store a fingerprint (FaceNet)."},
 	{ID: "cluster", Script: "cluster_faces.py", Title: "Grouping people", Detail: "Faces with similar fingerprints become the same person; two faces in one photo never do."},
 	{ID: "quality", Script: "quality_check.py", Title: "Checking blur and eyes", Detail: `Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".`},
-	{ID: "similar", Script: "group_similar.py", Title: "Picking the best photos", Detail: `Group burst shots (alike and at most 5 seconds apart) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.`},
+	{ID: "similar", Script: "group_similar.py", Title: "Picking the best photos", Detail: `Group burst shots (alike and at most 5 seconds apart; without a capture time: almost the same picture) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.`},
 	{ID: "organize", Script: "client_folders.py", Title: "Building client folders", Detail: "Clients/<client>/<event>/: hard links from the same drive, checked copies from another drive (free space checked first); People/<person>/ as hard links. The source files are only read."},
 }
 
