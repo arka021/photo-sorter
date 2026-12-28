@@ -1,15 +1,17 @@
 """
-Find the photos a selfie's face appears in, among ALL photos of the photo sorter
-(every client, every folder), using the face fingerprints scan_faces.py already stored
-in faces.embedding. No face is detected again.
+Find the photos of ONE event that a selfie's face appears in, using the face fingerprints
+scan_faces.py already stored in faces.embedding. No face is detected again.
 
 How it works:
-  1. every stored face fingerprint is loaded once into memory (numpy), and reloaded
-     when the faces table changes (a new import or a new face scan);
-  2. similarity = dot product of two fingerprints (both have length 1, so this is the
+  1. an event is one client (guest_events.client_id): only the faces in that client's photos are
+     loaded, so a photo of another client can never be found;
+  2. they stay in memory (numpy) for the next guests, and are loaded again when the client's
+     faces change (a new import or a new face scan). Only the last KEEP_CLIENTS clients are kept,
+     and faces are read in small parts, for PCs with little memory;
+  3. similarity = dot product of two fingerprints (both have length 1, so this is the
      cosine similarity): 1.0 = identical, near 0 = unrelated;
-  3. each photo gets the score of its best-matching face; photos at or above
-     MATCH_THRESHOLD are returned, best first, at most MATCH_MAX_PHOTOS.
+  4. each photo gets the score of its best-matching face; ALL photos at or above
+     MATCH_THRESHOLD are returned, best first.
 
 MATCH_THRESHOLD (in .env, default 0.72): the same person seen from the side or small in a group
 photo often scores only 0.72-0.80. Strangers scored up to 0.73 (one of 66 matches on 138 test
@@ -19,44 +21,58 @@ Higher = fewer wrong photos but more missed ones; lower = the opposite.
 
 import os
 import threading
+from collections import OrderedDict
 
 import numpy as np
 
 import db
 
 THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.72"))
-MAX_PHOTOS = int(os.getenv("MATCH_MAX_PHOTOS", "300"))
+KEEP_CLIENTS = 3  # about 2 KB per face
+READ_AT_ONCE = 500
 
-_cache = {"key": None, "photo_ids": None, "vectors": None}
+_cache = OrderedDict()  # client id -> (key, photo ids, vectors), the last used one at the end
 _lock = threading.Lock()
 
+_FACES = ("FROM faces f JOIN photos p ON p.id = f.photo_id "
+          "WHERE p.client_id = %s AND f.embedding IS NOT NULL AND p.preview_path IS NOT NULL")
 
-def _library():
-    """(photo_ids, vectors) of every stored face, cached until the faces table changes."""
-    key = db.fetch_one("SELECT count(*) AS n, coalesce(max(id), 0) AS last FROM faces WHERE embedding IS NOT NULL")
-    key = (key["n"], key["last"])
+
+def _load(client_id):
+    """(photo_ids, vectors) of the client's faces, straight from the database."""
+    ids, parts = [], []
+    with db.get_conn() as conn, conn.cursor(name="guest_faces") as cur:  # named: rows come in parts
+        cur.itersize = READ_AT_ONCE
+        cur.execute(f"SELECT f.photo_id, f.embedding {_FACES}", (client_id,))
+        while rows := cur.fetchmany(READ_AT_ONCE):
+            ids += [r[0] for r in rows]
+            parts.append(np.array([r[1] for r in rows], dtype=np.float32))
+    return np.array(ids, dtype=np.int64), np.concatenate(parts) if parts else np.zeros((0, 512), np.float32)
+
+
+def _library(client_id):
+    """(photo_ids, vectors) of the client's faces, cached until they change."""
+    row = db.fetch_one(f"SELECT count(*) AS n, coalesce(max(f.id), 0) AS last {_FACES}", (client_id,))
+    key = (row["n"], row["last"])
     with _lock:
-        if _cache["key"] != key:
-            rows = db.fetch_all(
-                "SELECT f.photo_id, f.embedding FROM faces f JOIN photos p ON p.id = f.photo_id "
-                "WHERE f.embedding IS NOT NULL AND p.preview_path IS NOT NULL"
-            )
-            _cache["photo_ids"] = np.array([r["photo_id"] for r in rows], dtype=np.int64)
-            _cache["vectors"] = (np.array([r["embedding"] for r in rows], dtype=np.float32)
-                                 if rows else np.zeros((0, 512), np.float32))
-            _cache["key"] = key
-        return _cache["photo_ids"], _cache["vectors"]
+        if client_id not in _cache or _cache[client_id][0] != key:
+            _cache[client_id] = (key, *_load(client_id))
+        _cache.move_to_end(client_id)
+        while len(_cache) > KEEP_CLIENTS:
+            _cache.popitem(last=False)
+        return _cache[client_id][1:]
 
 
-def find_photos(embedding, threshold=THRESHOLD, limit=MAX_PHOTOS):
-    """[(photo_id, similarity), ...] best first: photos with a face at least `threshold` alike."""
-    photo_ids, vectors = _library()
-    if not len(photo_ids):
+def find_photos(client_id, embedding, threshold=THRESHOLD):
+    """[(photo_id, similarity), ...] best first: every photo of this client with a face at least
+    `threshold` alike. An event that is not linked to a client (None) finds nothing."""
+    if client_id is None:
         return []
+    photo_ids, vectors = _library(client_id)
     scores = vectors @ np.asarray(embedding, dtype=np.float32)
     best = {}
-    for pid, score in zip(photo_ids[scores >= threshold], scores[scores >= threshold]):
-        pid, score = int(pid), float(score)
+    for i in np.flatnonzero(scores >= threshold):
+        pid, score = int(photo_ids[i]), float(scores[i])
         if score > best.get(pid, -1.0):
             best[pid] = score
-    return sorted(best.items(), key=lambda x: x[1], reverse=True)[:limit]
+    return sorted(best.items(), key=lambda x: (-x[1], x[0]))
