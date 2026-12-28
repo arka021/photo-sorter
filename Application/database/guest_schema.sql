@@ -1,5 +1,5 @@
 -- Guest photo delivery: events that guests can open, the guests who sign up, and their photos.
--- NEW tables only: the photo sorter's own tables (events, photos, faces, ...) are not touched.
+-- Runs after schema.sql. The only change to the photo sorter's own tables is people.guest_id.
 -- Safe to run more than once.
 
 BEGIN;
@@ -63,6 +63,45 @@ CREATE TABLE IF NOT EXISTS guest_matches (
     selected    BOOLEAN NOT NULL DEFAULT FALSE,   -- ticked by the guest
     PRIMARY KEY (guest_id, photo_id)
 );
+
+-- ---------- which person in the photos is this guest ----------
+-- One guest per phone number and event: signing up again updates the row. Older double rows: the
+-- newest one stays.
+DELETE FROM guest_visitors a USING guest_visitors b
+WHERE a.event_id = b.event_id AND a.phone = b.phone AND a.id < b.id;
+CREATE UNIQUE INDEX IF NOT EXISTS guest_visitors_event_phone ON guest_visitors(event_id, phone);
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- Kept only until the guest is linked to a person, at most until face_until (GUEST_FACE_DAYS): the
+-- face fingerprint, to try again when photos are added, and a small picture of the face for the
+-- review. The selfie itself is never stored.
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS face_embedding REAL[];
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS face_crop BYTEA;  -- JPEG, 240 px
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS face_until TIMESTAMPTZ;
+
+-- auto = clear match, pending = waits for the review, approved / rejected = decided in the app.
+-- A rejected (or undone) link is kept, so the same guess is not made again.
+CREATE TABLE IF NOT EXISTS guest_person_links (
+    id          SERIAL PRIMARY KEY,
+    guest_id    INT NOT NULL REFERENCES guest_visitors(id) ON DELETE CASCADE,
+    cluster     INT NOT NULL REFERENCES persons(cluster) ON DELETE CASCADE,
+    similarity  REAL NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('auto', 'pending', 'approved', 'rejected')),
+    reason      TEXT,                               -- why it was not linked by itself (link_guests.py)
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at  TIMESTAMPTZ,
+    UNIQUE (guest_id, cluster)
+);
+CREATE INDEX IF NOT EXISTS idx_guest_links_cluster ON guest_person_links(cluster);
+-- a guest is one person, and a person is one guest
+CREATE UNIQUE INDEX IF NOT EXISTS guest_links_one_person ON guest_person_links(guest_id)
+    WHERE status IN ('auto', 'approved');
+CREATE UNIQUE INDEX IF NOT EXISTS guest_links_one_guest ON guest_person_links(cluster)
+    WHERE status IN ('auto', 'approved');
+
+-- Who gave a person the name: NULL = typed in the app (never overwritten), else this guest.
+-- Deleting the guest removes that name too.
+ALTER TABLE people ADD COLUMN IF NOT EXISTS guest_id INT REFERENCES guest_visitors(id) ON DELETE CASCADE;
 
 -- the test event (not linked to a client yet: guest_events.client_id)
 INSERT INTO guest_events (slug, name)

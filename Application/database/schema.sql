@@ -263,3 +263,33 @@ ALTER TABLE photo_companions ADD COLUMN IF NOT EXISTS client_file TEXT;
 -- RAW companions moved to Backup with their photo (as similar_backups.companions)
 ALTER TABLE duplicate_backups ADD COLUMN IF NOT EXISTS companions JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE review_backups ADD COLUMN IF NOT EXISTS companions JSONB NOT NULL DEFAULT '[]';
+
+-- ---------- people that stay the same ----------
+-- One row per person ("Person <cluster>"). cluster_faces.py finds each person again after new photos
+-- or a new face scan, by the average face in person_anchors, and keeps the number. So names
+-- (people), guest links (guest_person_links) and People/<name>/ stay with the right person.
+CREATE TABLE IF NOT EXISTS persons (
+    cluster    INT PRIMARY KEY,
+    client_id  INT REFERENCES clients(id) ON DELETE CASCADE
+);
+-- The average face (length 1). Two people merged by hand keep both averages, so the next grouping
+-- puts them together again instead of splitting them.
+CREATE TABLE IF NOT EXISTS person_anchors (
+    id         SERIAL PRIMARY KEY,
+    cluster    INT NOT NULL REFERENCES persons(cluster) ON DELETE CASCADE,
+    embedding  REAL[] NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_person_anchors_cluster ON person_anchors(cluster);
+
+-- people from before these tables (does nothing once they are in)
+INSERT INTO persons (cluster, client_id)
+SELECT f.person_cluster, min(p.client_id) FROM faces f JOIN photos p ON p.id = f.photo_id
+WHERE f.person_cluster IS NOT NULL AND f.person_cluster NOT IN (SELECT cluster FROM persons)
+GROUP BY f.person_cluster ON CONFLICT DO NOTHING;
+INSERT INTO person_anchors (cluster, embedding)
+SELECT cluster, array_agg(v ORDER BY i) FROM (
+    SELECT f.person_cluster AS cluster, e.i, avg(e.v)::real AS v
+    FROM faces f, unnest(f.embedding) WITH ORDINALITY e(v, i)
+    WHERE f.person_cluster IN (SELECT cluster FROM persons EXCEPT SELECT cluster FROM person_anchors)
+    GROUP BY f.person_cluster, e.i) x
+GROUP BY cluster;
