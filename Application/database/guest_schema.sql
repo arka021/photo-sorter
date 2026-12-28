@@ -1,4 +1,4 @@
--- Guest photo delivery, Step 1: events that guests can open, and the guests who sign up.
+-- Guest photo delivery: events that guests can open, the guests who sign up, and their photos.
 -- NEW tables only: the photo sorter's own tables (events, photos, faces, ...) are not touched.
 -- Safe to run more than once.
 
@@ -21,19 +21,39 @@ CREATE TABLE IF NOT EXISTS guest_visitors (
     phone          CHAR(10) NOT NULL CHECK (phone ~ '^[6-9][0-9]{9}$'),  -- 10 digits, no +91
     consent_given  BOOLEAN NOT NULL CHECK (consent_given),              -- must be true
     consent_time   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    selfie_path    TEXT,          -- temporary file name in guest_app/tmp_selfies (empty once deleted)
+    selfie_path    TEXT,          -- not used any more: a selfie is never saved
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_guest_visitors_event ON guest_visitors(event_id);
 
--- Guests only scan the QR code and take a selfie: name and phone are optional.
--- (Their checks still apply when a value is given.)
+-- One client = one event: a selfie is only compared with the photos of this client. An event
+-- without a client finds nothing. When the client is deleted, its guests stay (SET NULL).
+ALTER TABLE guest_events ADD COLUMN IF NOT EXISTS client_id INT UNIQUE REFERENCES clients(id) ON DELETE SET NULL;
+
+-- Guests who came before name and phone were asked have none, so the columns may be empty;
+-- every guest with a session must have them (guest_visitors_session_check below).
 ALTER TABLE guest_visitors ALTER COLUMN name DROP NOT NULL;
 ALTER TABLE guest_visitors ALTER COLUMN phone DROP NOT NULL;
 
--- a long random key per guest: the guest's page uses it to see its matches and save its selection
+-- old key without an end date: no longer accepted, only kept for the rows that have one
 ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS access_token TEXT UNIQUE;
+
+-- "send me offers": separate from the consent for the photo search, and off unless ticked
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS marketing_consent BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS marketing_consent_time TIMESTAMPTZ;  -- empty = not given
+
+-- The guest's session. Only the SHA-256 of the random key is stored: whoever reads this table
+-- cannot use it to open a guest's photos. After token_expires_at the key is refused.
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS token_hash CHAR(64) UNIQUE;
+ALTER TABLE guest_visitors ADD COLUMN IF NOT EXISTS token_expires_at TIMESTAMPTZ;
+
+ALTER TABLE guest_visitors DROP CONSTRAINT IF EXISTS guest_visitors_session_check;
+ALTER TABLE guest_visitors ADD CONSTRAINT guest_visitors_session_check
+    CHECK (token_hash IS NULL OR (name IS NOT NULL AND phone IS NOT NULL AND token_expires_at IS NOT NULL));
+ALTER TABLE guest_visitors DROP CONSTRAINT IF EXISTS guest_visitors_marketing_check;
+ALTER TABLE guest_visitors ADD CONSTRAINT guest_visitors_marketing_check
+    CHECK (marketing_consent = (marketing_consent_time IS NOT NULL));
 
 -- the photos that matched a guest's selfie, and the ones the guest selected
 CREATE TABLE IF NOT EXISTS guest_matches (
@@ -44,7 +64,7 @@ CREATE TABLE IF NOT EXISTS guest_matches (
     PRIMARY KEY (guest_id, photo_id)
 );
 
--- the test event
+-- the test event (not linked to a client yet: guest_events.client_id)
 INSERT INTO guest_events (slug, name)
 VALUES ('test', 'Test event')
 ON CONFLICT (slug) DO NOTHING;
