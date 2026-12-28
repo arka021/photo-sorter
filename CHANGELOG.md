@@ -2,7 +2,9 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-28
+
+Guest photos by QR code: selfie or gallery photo, own photos only, ZIP download. Better similar photos.
 
 ### Guest photos
 - Guests enter name and phone number, agree to the photo search (offers are a separate, optional box), and download
