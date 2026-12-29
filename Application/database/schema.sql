@@ -164,6 +164,7 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS best_score REAL;      -- 0 to 100, c
 -- "Make best" in the web app. Separate from best_score, so grouping again keeps the user's choice.
 -- The best photo of a group = picked_best first, then the highest best_score.
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS picked_best BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS faces_min_px INT;     -- smallest face size the faces were looked for at (scan_faces.py --add-missed)
 CREATE INDEX IF NOT EXISTS idx_photos_similar ON photos(similar_group);
 
 -- Best Photos group: one per client, the starting point for albums (web app).

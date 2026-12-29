@@ -154,6 +154,10 @@ downloads their own photos: one by one, or the selected ones as a ZIP, original 
    take the selfie with their normal camera. Windows Firewall must allow port 8000 from the local network (once, as admin):
    `netsh advfirewall firewall add rule name="Photo Sorter guest app" dir=in action=allow protocol=TCP localport=8000 remoteip=localsubnet`
 
+- **Search finds a person's side views and small faces too:** a selfie that clearly matches one person also brings
+  that person's photos whose face is still fairly alike (`MATCH_PERSON*` settings below). Photos scanned before the
+  smallest face size went from 40 to 28 px: `cd Application/ai`, then `venv\Scripts\python.exe scan_faces.py --add-missed`
+  and `venv\Scripts\python.exe cluster_faces.py`. It only adds faces: stored faces, people and names stay.
 - Every thumbnail and download is checked on the server: a guest only gets photos matched to their own selfie. The
   session is a random key in a cookie and ends after 24 hours; the database only has its hash.
 - The selfie itself is never stored. Face measurements and a 240 px face picture are kept until the guest is linked to a
@@ -207,3 +211,6 @@ cd Application/frontend && npm run dev
 | `LINK_AUTO`, `LINK_GAP`, `LINK_REVIEW` | `0.80`, `0.10`, `0.65` | guest app: limits for linking a guest to a person |
 | `GUEST_FACE_DAYS` | `30` | guest app: how long the face of a guest who is not linked is kept |
 | `MATCH_THRESHOLD` | `0.72` | guest app: how alike a face must be (higher = stricter) |
+| `MATCH_PERSON` | `0.78` | guest app: the selfie is clearly this person (best face this alike) ... |
+| `MATCH_PERSON_GAP` | `0.08` | ... and no other person comes this close; then that person's photos are added |
+| `MATCH_PERSON_FLOOR` | `0.60` | ... if their face is at least this alike (side views, small faces in groups) |
