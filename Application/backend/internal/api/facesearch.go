@@ -108,9 +108,10 @@ type savedQuery struct {
 type faceSearch struct {
 	s *Server
 
-	mu      sync.Mutex
-	worker  *worker
-	queries map[string]savedQuery // uploaded photos: token -> faces (kept for an hour, at most 20)
+	mu       sync.Mutex
+	worker   *worker
+	lastUsed time.Time             // the last search (memory saver: the worker stops when idle)
+	queries  map[string]savedQuery // uploaded photos: token -> faces (kept for an hour, at most 20)
 
 	indexMu sync.Mutex
 	key     string // changes when the faces table changes
@@ -191,17 +192,43 @@ func (f *faceSearch) getWorker() *worker {
 	if f.worker == nil {
 		f.worker = f.startWorker()
 	}
+	f.lastUsed = time.Now()
 	return f.worker
 }
 
 // warmUp starts the worker at server start, so the first "Search by face" does not wait for it.
+// With the memory saver (cfg.MemorySaver) it starts at the first search instead, and stops again
+// after cfg.FaceIdle without a search: its face models take about 0.5 GB.
 func (f *faceSearch) warmUp() {
+	if f.s.cfg.MemorySaver {
+		log.Println("Memory saver: face search starts at the first search")
+		go f.stopWhenIdle()
+		return
+	}
 	w := f.getWorker()
 	select {
 	case <-w.ready:
 		log.Println("Face search ready")
 	case <-w.gone:
 		log.Println(w.err)
+	}
+}
+
+func (f *faceSearch) stopWhenIdle() {
+	for range time.Tick(time.Minute) {
+		f.mu.Lock()
+		w := f.worker
+		if w != nil && time.Since(f.lastUsed) > f.s.cfg.FaceIdle {
+			w.mu.Lock()
+			busy := len(w.pending) > 0
+			w.mu.Unlock()
+			if !busy {
+				f.worker = nil
+				_ = w.stdin.Close() // face_worker.py ends when its input closes
+				log.Println("Face search stopped (no search for a while): it starts again at the next one")
+			}
+		}
+		f.mu.Unlock()
 	}
 }
 

@@ -40,6 +40,7 @@ import numpy as np
 import psycopg2
 from PIL import Image
 
+import low_memory
 from find_duplicates import UnionFind
 from scan_exif import client_filter, load_config
 
@@ -55,7 +56,7 @@ CLIP_AND_PHASH = 0.90 # this alike is enough if the phash distance is at most SI
 WEIGHTS = {"sharp": 60, "eyes": 25, "exposure": 15}
 EYES_OPEN = 0.3       # blink score up to here = open (full points)
 EYES_CLOSED = 0.6     # from here = closed (no points)
-SIM_BATCH = int(os.getenv("SIMILAR_BATCH", "32"))  # photos per batch for the picture vectors
+SIM_BATCH = int(os.getenv("SIMILAR_BATCH", "8" if low_memory.on() else "32"))  # photos per batch for the picture vectors
 SIM_CLIP = float(os.getenv("SIMILAR_CLIP", "0.94"))  # small-CLIP likeness that makes two photos similar
 SIM_SECONDS = float(os.getenv("SIMILAR_CLIP_SECONDS", "60"))  # ... if taken at most this far apart
 

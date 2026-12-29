@@ -193,6 +193,30 @@ Undo a link on the Guests page or the person's page. **Same person as...** on a 
 cannot be undone. Phone numbers are only shown in this app, never by the guest app. A selfie can be a picture of somebody
 else, so look at automatic names too. Deleting a guest does not remove the data from old database backups.
 
+### PCs with 4 GB of RAM
+
+The import steps run one at a time, each reads small copies (1600 px work copy, 512 px preview), loads its
+model once and saves its progress as it goes, so a stopped import goes on with **Resume**. Peak memory per
+step, measured with 92 MB, 60-megapixel photos, on a PC without Intel graphics:
+
+| Step | Before | Now (memory saver) |
+| --- | --- | --- |
+| Sorting into folders (CLIP ViT-L-14) | 3,649 MB (PyTorch) | **1,317 MB** (ONNX Runtime) |
+| Sorting again, picture vectors already saved | 349 MB | **42 MB** |
+| Picking the best photos (small CLIP) | 478 MB | 440 MB |
+| Making previews, faces, blur and eyes | 512, 631, 550 MB | same |
+| Face search worker, idle | 511 MB, always | **0**: starts at the first search, stops after 10 minutes |
+| Guest app, idle | 533 MB | **63 MB**; 5 MB after 15 minutes without a selfie |
+
+- **Memory saver** (`MEMORY_SAVER` in `.env`: `auto`, `on`, `off`; auto = on with 6 GB of RAM or less): smaller
+  batches (4 photos for folders, 8 for picture vectors), face models only while they are used.
+- Without Intel graphics, folders use **ONNX Runtime** instead of PyTorch (`ai/sim_clip.py`; `CLIP_DEVICE=torch`
+  goes back). Each model is converted once into `Data/models/clip_onnx/` (a minute; the conversion itself needs
+  about 5 GB, so on a 4 GB PC copy that folder from a bigger PC, or let Windows use its page file once).
+- **Docker Desktop** takes about 1.5 GB by itself (the database inside it only about 100 MB). On a 4 GB PC
+  lower it in Docker Desktop → Settings → Resources, or install PostgreSQL 16 for Windows instead and set
+  `POSTGRES_HOST`/`POSTGRES_PORT` in `.env`.
+
 ### Developing the React app
 
 Run these in two terminals, then open http://localhost:5173 (hot reload; `/api` is proxied to port 3000):
@@ -224,4 +248,8 @@ cd Application/frontend && npm run dev
 | `MATCH_PERSON_GAP` | `0.08` | ... and no other person comes this close; then that person's photos are added |
 | `MATCH_PERSON_FLOOR` | `0.60` | ... if their face is at least this alike (side views, small faces in groups) |
 | `SIMILAR_CLIP`, `SIMILAR_CLIP_SECONDS` | `0.94`, `60` | similar photos: small CLIP likeness and the most seconds apart |
-| `SIMILAR_BATCH` | `32` | similar photos: photos per batch for the picture vectors |
+| `SIMILAR_BATCH` | `32` (memory saver `8`) | similar photos: photos per batch for the picture vectors |
+| `MEMORY_SAVER` | `auto` | `on` / `off`; auto = on with 6 GB of RAM or less (see "PCs with 4 GB of RAM") |
+| `CLASSIFY_BATCH` | `16` (memory saver `4`) | folders: photos looked at a time |
+| `CLIP_DEVICE` | `auto` | folders: `auto` (Intel graphics, else ONNX Runtime), `onnx`, `torch` |
+| `FACE_IDLE_MINUTES`, `GUEST_FACE_IDLE_MINUTES` | `10`, `15` | memory saver: face models are let go after this long unused |

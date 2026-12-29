@@ -32,7 +32,9 @@ Usage (from the ai folder, venv active):
 """
 
 import bisect
+import gc
 import hashlib
+import importlib.metadata
 import json
 import os
 import zipfile
@@ -40,18 +42,17 @@ from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
-import open_clip
 import psycopg2
-import torch
 from PIL import Image
 
 import fast_clip
+import low_memory
 from paths import MODELS_DIR
 from scan_exif import client_filter, load_config
 
 RULES_FILE = Path(__file__).resolve().parent / "folder_rules.json"
 GAP_HOURS = 3      # photos further apart than this are never neighbours (same as group_events.py)
-BATCH = 16
+BATCH = int(os.getenv("CLASSIFY_BATCH", "4" if low_memory.on() else "16"))  # photos at a time
 
 
 # ---------- rules ----------
@@ -123,31 +124,44 @@ class FolderModel:
         m = rules["model"]
         self.name, self.pretrained = m["name"], m["pretrained"]
         self.key = f"{self.name}/{self.pretrained}"
-        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
-        cfg = open_clip.get_pretrained_cfg(self.name, self.pretrained) or {}
-        self.scale, self._torch, self._fast, self._looked = None, None, None, False
-        # the same preparation of a photo as create_model_and_transforms() makes
-        size = open_clip.get_model_config(self.name)["vision_cfg"]["image_size"]
-        self.preprocess = open_clip.image_transform(
-            size, is_train=False, mean=cfg.get("mean"), std=cfg.get("std"),
-            interpolation=cfg.get("interpolation"), resize_mode=cfg.get("resize_mode"),
-        )
+        self.scale, self._torch, self._fast, self._onnx, self._looked = None, None, None, None, False
+        self._preprocess = None
         texts = [("main", [p for _, p in rules["mains"]])]
         texts += [(main, [p for _, p in subs]) for main, subs in rules["subs"].items()]
         vecs = self._descriptions(texts)
         self.main_text = vecs[0]
         self.sub_text = {main: v for (main, _), v in zip(texts[1:], vecs[1:])}
 
+    # PyTorch and open_clip (about 0.3 GB just to import) are only imported when they are used:
+    # with ONNX Runtime or Intel graphics and known prompts, a run never needs them (4 GB PCs).
     def torch_model(self):
         if self._torch is None:
+            import open_clip  # noqa: PLC0415
+            import torch  # noqa: PLC0415
+
+            torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
             print(f"Loading {self.name} ...", flush=True)
             self._torch = open_clip.create_model(self.name, pretrained=self.pretrained).eval()
         return self._torch
 
+    @property
+    def preprocess(self):
+        """The same preparation of a photo as open_clip's create_model_and_transforms() makes."""
+        if self._preprocess is None:
+            import open_clip  # noqa: PLC0415
+
+            cfg = open_clip.get_pretrained_cfg(self.name, self.pretrained) or {}
+            size = open_clip.get_model_config(self.name)["vision_cfg"]["image_size"]
+            self._preprocess = open_clip.image_transform(
+                size, is_train=False, mean=cfg.get("mean"), std=cfg.get("std"),
+                interpolation=cfg.get("interpolation"), resize_mode=cfg.get("resize_mode"),
+            )
+        return self._preprocess
+
     def _descriptions(self, texts):
         """One array per (name, [prompts of a folder, ...]); kept in Data/models/clip/ until the
         prompts or the model change."""
-        ident = json.dumps([self.key, open_clip.__version__, texts], ensure_ascii=False)
+        ident = json.dumps([self.key, importlib.metadata.version("open_clip_torch"), texts], ensure_ascii=False)
         file = MODELS_DIR / "clip" / f"prompts-{hashlib.sha256(ident.encode()).hexdigest()[:16]}.npz"
         try:
             with np.load(file) as z:
@@ -155,6 +169,9 @@ class FolderModel:
                 return [z[f"t{i}"] for i in range(len(texts))]
         except (OSError, KeyError, ValueError, zipfile.BadZipFile):
             pass  # not there yet, or damaged: made again
+        import open_clip  # noqa: PLC0415
+        import torch  # noqa: PLC0415
+
         model = self.torch_model()
         tokenizer = open_clip.get_tokenizer(self.name)
         self.scale = float(model.logit_scale.detach().exp())
@@ -175,10 +192,8 @@ class FolderModel:
 
     def _encode(self, images):
         """CLIP vectors (length 1) of prepared photos."""
-        if not self._looked:  # the first photos of this run
-            self._looked = True
-            self._fast = fast_clip.load(self.key) or fast_clip.build(self.key, lambda: self.torch_model().visual)
-            print("  using Intel graphics" if self._fast else "  using the processor", flush=True)
+        import torch  # noqa: PLC0415  (already loaded: this is the PyTorch or Intel graphics way)
+
         batch = torch.stack(images)
         f = None
         if self._fast:
@@ -192,9 +207,42 @@ class FolderModel:
                 f = self.torch_model().encode_image(batch).numpy()
         return f / np.linalg.norm(f, axis=-1, keepdims=True)
 
+    def _pick(self, pictures):
+        """Where photos are looked at, decided once per run: Intel graphics (fast_clip.py), else the
+        processor with ONNX Runtime (sim_clip.py: the same model, about 1.3-1.5 GB instead of
+        PyTorch's 3.6 GB), else PyTorch. CLIP_DEVICE in .env: auto (default), onnx, torch."""
+        self._looked = True
+        device = os.getenv("CLIP_DEVICE", "auto").lower()
+        if device == "auto":
+            self._fast = fast_clip.load(self.key) or fast_clip.build(self.key, lambda: self.torch_model().visual)
+            if self._fast:
+                print("  using Intel graphics", flush=True)
+                return
+        if device in ("auto", "onnx"):
+            try:
+                import sim_clip  # noqa: PLC0415
+
+                self._onnx = sim_clip.load(pictures[:4], name=self.name, pretrained=self.pretrained)
+                self._torch = None  # loaded for a first conversion: not needed any more
+                gc.collect()
+                print("  using the processor (ONNX Runtime)", flush=True)
+                return
+            except Exception as e:  # noqa: BLE001 - go on with PyTorch
+                print(f"  ONNX Runtime not used: {e}", flush=True)
+        print("  using the processor (PyTorch)", flush=True)
+
     def embed(self, paths, on_batch=None):
         """CLIP vector per photo (None if it cannot be opened)."""
         out = [None] * len(paths)
+        if not self._looked and paths:
+            self._pick(paths)
+        if self._onnx is not None:
+            for i in range(0, len(paths), BATCH):
+                for j, v in enumerate(self._onnx.vectors(paths[i:i + BATCH]), i):
+                    out[j] = v if v.any() else None
+                if on_batch:
+                    on_batch(min(i + BATCH, len(paths)), len(paths))
+            return out
         for i in range(0, len(paths), BATCH):
             images, idx = [], []
             for j, p in enumerate(paths[i:i + BATCH], i):

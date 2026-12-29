@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -34,8 +36,26 @@ type Config struct {
 	GuestPort int
 	GuestHost string // GUEST_HOST: 0.0.0.0 lets phones on the same Wi-Fi reach the guest app
 
+	// MEMORY_SAVER (auto, on, off; auto = on with 6 GB of RAM or less, like ai/low_memory.py): the
+	// face search worker (about 0.5 GB) starts at the first search, not with the server, and stops
+	// after FaceIdle (FACE_IDLE_MINUTES, default 10) without a search.
+	MemorySaver bool
+	FaceIdle    time.Duration
+
 	DBHost, DBName, DBUser, DBPassword string
 	DBPort                             int
+}
+
+// memorySaver: "on" / "off", or "auto": on when the PC has at most 6 GB of RAM.
+func memorySaver(setting string) bool {
+	switch strings.ToLower(strings.TrimSpace(setting)) {
+	case "on", "1", "true", "yes":
+		return true
+	case "off", "0", "false", "no":
+		return false
+	}
+	ram := totalRAMGB()
+	return ram > 0 && ram <= 6
 }
 
 func env(name, fallback string) string {
@@ -119,6 +139,12 @@ func Load() (*Config, error) {
 	c.Python = env("PYTHON", venv)
 	c.Host = env("WEB_HOST", "127.0.0.1")
 	c.GuestHost = env("GUEST_HOST", "127.0.0.1")
+	c.MemorySaver = memorySaver(env("MEMORY_SAVER", "auto"))
+	idle, err := envInt("FACE_IDLE_MINUTES", 10)
+	if err != nil {
+		return nil, err
+	}
+	c.FaceIdle = time.Duration(max(1, idle)) * time.Minute
 	c.DBHost = env("POSTGRES_HOST", "localhost")
 	c.DBName = env("POSTGRES_DB", "photo_sorter")
 	c.DBUser = env("POSTGRES_USER", "photo")

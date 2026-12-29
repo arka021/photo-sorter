@@ -10,22 +10,31 @@ The selfie's face fingerprint, measured with the SAME model and settings as the 
 
 The selfie is a picture in memory: this file never writes it to disk. face_picture() cuts out the small
 picture of the face for the review page.
-The models load once (a few seconds); warm_up() does that when the app starts.
+The models load once (a few seconds); warm_up() does that when the app starts. With the memory saver
+(ai/low_memory.py, PCs with 6 GB or less) they load at the first selfie instead, and are let go
+after GUEST_FACE_IDLE_MINUTES (default 15) without a selfie: about 0.5 GB back.
 """
 
+import gc
 import io
+import os
 import threading
-
-import torch
+import time
 
 import db  # noqa: F401  adds ai/ to sys.path
-from face_engine import FaceEngine
+import low_memory
+
+# PyTorch and the face models (face_engine.py) are imported at the first use, not at start:
+# with the memory saver an idle guest app then stays small.
 
 FACE_SIDE = 240
 SECOND_FACE = 0.5  # a second face at least this part of the largest one's size counts as "two people"
 
 _engine = None
 _lock = threading.Lock()  # one face measurement at a time: the model is not shared between threads
+_last_used = 0.0
+SAVER = low_memory.on()
+IDLE_SECONDS = float(os.getenv("GUEST_FACE_IDLE_MINUTES", "15")) * 60
 
 
 class NoFaceError(Exception):
@@ -37,14 +46,48 @@ class ManyFacesError(Exception):
 
 
 def _get_engine():
-    global _engine
+    global _engine, _last_used
     if _engine is None:
+        from face_engine import FaceEngine  # noqa: PLC0415
+
         _engine = FaceEngine()
+    _last_used = time.monotonic()
     return _engine
 
 
+def _give_back_memory():
+    """Freed memory stays with the process for re-use; this hands the unused pages back to Windows."""
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        kernel32, psapi = ctypes.WinDLL("kernel32"), ctypes.WinDLL("psapi")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE  # 64-bit handle, not a 32-bit int
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+        psapi.EmptyWorkingSet(kernel32.GetCurrentProcess())
+
+
+def _let_go_when_idle():
+    """Memory saver: drop the face models after IDLE_SECONDS without a selfie."""
+    global _engine
+    while True:
+        time.sleep(60)
+        with _lock:
+            if _engine is not None and time.monotonic() - _last_used > IDLE_SECONDS:
+                _engine = None
+                gc.collect()
+                _give_back_memory()
+                print("Face models let go (no selfie for a while): they load again at the next one", flush=True)
+
+
 def warm_up():
-    """Load the face models now, so the first guest does not wait for it."""
+    """Load the face models now, so the first guest does not wait for it. With the memory saver
+    they load at the first selfie instead, and are let go again when no guest comes for a while."""
+    if SAVER:
+        threading.Thread(target=_let_go_when_idle, daemon=True).start()
+        print("Memory saver: face models load at the first selfie", flush=True)
+        return
     with _lock:
         _get_engine()
 
@@ -65,6 +108,8 @@ def selfie_face(img):
     img: the selfie as an upright PIL image."""
     # no_grad here: FaceEngine turns PyTorch's training mode off only in the thread that
     # created it, and the web server measures each selfie in a different thread
+    import torch  # noqa: PLC0415  (loaded once; later imports are instant)
+
     with _lock, torch.no_grad():
         (work_w, _), found = _get_engine().find(img)
     if not found:
