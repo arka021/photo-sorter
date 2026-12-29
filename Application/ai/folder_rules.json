@@ -16,10 +16,10 @@
   },
 
   "limits": {
-    "_note": "min_confidence: the main folder must get at least this, else 'unsorted'. min_margin: and be at least this far ahead of the second best. sub_min_confidence: the sub-folder must get at least this (within its main folder), else '<main>/others'. min_photos_per_folder: a sub-folder with fewer photos goes into '<main>/others', a main folder with fewer goes into 'unsorted'. day_folder_from: the same folder on different days becomes one folder per day ('marriage/wedding 14 dec') only for days with at least this many of its photos, and only if two or more days have that many; smaller days join the nearest such day. 'unsorted' is never split by day.",
+    "_note": "min_confidence: the main folder must get at least this, else 'unsorted'. min_margin: and be at least this far ahead of the second best. sub_min_confidence: the sub-folder must get at least this (within its main folder), else the photo goes to 'review' to be checked by hand (never into the closest sub-folder); a main folder can give one sub-folder a stricter limit with its own 'sub_min_confidence': {'<sub>': 0.85}. Every photo's scores and folder are written to Data/reports/folders-<client>.csv after each run, to tune these numbers. min_photos_per_folder: a sub-folder with fewer photos goes into '<main>/others', a main folder with fewer goes into 'unsorted'. day_folder_from: the same folder on different days becomes one folder per day ('marriage/wedding 14 dec') only for days with at least this many of its photos, and only if two or more days have that many; smaller days join the nearest such day. 'unsorted' is never split by day.",
     "min_confidence": 0.45,
     "min_margin": 0.15,
-    "sub_min_confidence": 0.40,
+    "sub_min_confidence": 0.50,
     "min_photos_per_folder": 2,
     "day_folder_from": 10
   },
@@ -36,11 +36,16 @@
 
   "unsorted": "unsorted",
   "others": "others",
+  "review": "review",
 
   "categories": {
     "marriage": {
       "min_confidence": 0.60,
       "needs_clear_evidence": true,
+      "sub_min_confidence": {
+        "_note": "biday is rare and other photos come close to it: measured on dolon, real biday photos scored 0.86-0.93, others that landed there 0.50-0.80",
+        "biday": 0.85
+      },
       "absorbs": ["party", "family", "kids", "food", "portrait", "everyday", "festival"],
       "prompts": [
         "a photo from an Indian wedding with the bride and groom",

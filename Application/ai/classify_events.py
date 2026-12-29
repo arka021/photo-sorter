@@ -88,7 +88,12 @@ def folder_names(rules):
             out += [f"{main}/{s}" for s, _ in rules["subs"][main]] + [f"{main}/{rules['others']}"]
         else:
             out.append(main)
-    return out + [rules["unsorted"]]
+    return out + [rules["unsorted"], review_name(rules)]
+
+
+def review_name(rules):
+    """Folder for photos whose sub-folder is unclear (score under its limit): checked by hand."""
+    return rules.get("review", "review")
 
 
 # ---------- model ----------
@@ -225,6 +230,7 @@ class Decider:
     def __init__(self, rules):
         self.rules = rules
         self.limits = rules["limits"]
+        self.review = review_name(rules)
         self.mains = [m for m, _ in rules["mains"]]
         # where each main folder's sub-folder probabilities are in a row of FolderModel.probs()
         self.sub_cols, at = {}, len(self.mains)
@@ -234,6 +240,29 @@ class Decider:
 
     def main_probs(self, p):
         return p[:len(self.mains)]
+
+    def sub_need(self, main, sub):
+        """The score a sub-folder needs: its own limit in folder_rules.json
+        (categories.<main>.sub_min_confidence.<sub>), else limits.sub_min_confidence."""
+        own = self.rules["categories"][main].get("sub_min_confidence", {})
+        return float(own.get(sub, self.limits["sub_min_confidence"]))
+
+    def scores(self, p):
+        """(best main, its score, second main, its score, best sub, its score, second sub, its score)
+        of one photo's own scores, for the log; sub parts None for a main folder without sub-folders."""
+        mp = self.main_probs(p)
+        o = np.argsort(-mp)
+        main = self.mains[o[0]]
+        out = [main, float(mp[o[0]]), self.mains[o[1]], float(mp[o[1]])]
+        if main in self.sub_cols:
+            at, names = self.sub_cols[main]
+            sp = p[at:at + len(names)]
+            so = np.argsort(-sp)
+            out += [names[so[0]], float(sp[so[0]])]
+            out += [names[so[1]], float(sp[so[1]])] if len(names) > 1 else [None, None]
+        else:
+            out += [None, None, None, None]
+        return out
 
     def decide(self, p):
         """(main or None, sub or None, main confidence). main None = unsorted."""
@@ -250,7 +279,8 @@ class Decider:
         at, names = self.sub_cols[main]
         sp = p[at:at + len(names)]
         k = int(np.argmax(sp))
-        sub = names[k] if sp[k] >= self.limits["sub_min_confidence"] else self.rules["others"]
+        # unsure of the sub-folder: to "review" (checked by hand), not into the closest sub-folder
+        sub = names[k] if sp[k] >= self.sub_need(main, names[k]) else self.review
         return main, sub, conf
 
     def decide_all(self, probs, times):
@@ -345,7 +375,7 @@ class Decider:
                     sp = probs[i][at:at + len(names)]
                     j = int(np.argmax(sp))
                     near = [decided[o][1] for o in order[lo:hi] if o != i and decided[o][0] == event]
-                    sure = (sp[j] >= self.limits["sub_min_confidence"]
+                    sure = (sp[j] >= self.sub_need(event, names[j])
                             and near.count(names[j]) >= majority * len(near))
                     sub = names[j] if sure else self.rules["others"]
                 out[i] = (event, sub, decided[i][2])
@@ -354,6 +384,8 @@ class Decider:
     def path(self, main, sub):
         if main is None:
             return self.rules["unsorted"]
+        if sub == self.review:
+            return self.review
         return f"{main}/{sub}" if sub else main
 
     def fold_small(self, paths):
@@ -363,7 +395,7 @@ class Decider:
             counts = {}
             for p in paths:
                 counts[p] = counts.get(p, 0) + 1
-            small = {p for p, n in counts.items() if n < least and p != self.rules["unsorted"]}
+            small = {p for p, n in counts.items() if n < least and p not in (self.rules["unsorted"], self.review)}
             if not small:
                 break
             new = []
@@ -378,18 +410,56 @@ class Decider:
         return paths
 
 
-def classify(model, decider, vecs, times):
-    """[(folder path, confidence)] for photos with CLIP vectors (None = could not be opened)."""
+def classify(model, decider, vecs, times, log=None):
+    """[(folder path, confidence)] for photos with CLIP vectors (None = could not be opened).
+    log: a list that gets one dict per photo: its scores, folder and why (see write_log)."""
     ok = [i for i, v in enumerate(vecs) if v is not None]
     result = [(decider.rules["unsorted"], 0.0)] * len(vecs)
+    if log is not None:
+        log[:] = [{"index": i, "folder": decider.rules["unsorted"], "why": "could not be opened"} for i in range(len(vecs))]
     if not ok:
         return result
     probs = model.probs([vecs[i] for i in ok])
     decisions = decider.decide_all(probs, [times[i] for i in ok])
     paths = decider.fold_small([decider.path(m, s) for m, s, _ in decisions])
-    for i, path, (_, _, conf) in zip(ok, paths, decisions):
+    for k, (i, path, (_, _, conf)) in enumerate(zip(ok, paths, decisions)):
         result[i] = (path, conf)
+        if log is not None:
+            own = decider.decide(probs[k])
+            own_path = decider.path(own[0], own[1])
+            names = ("main", "main_score", "main_2nd", "main_2nd_score", "sub", "sub_score", "sub_2nd", "sub_2nd_score")
+            entry = dict(zip(names, decider.scores(probs[k])))
+            decided = decider.path(*decisions[k][:2])  # after the neighbours, before small folders
+            if path != decided:
+                why = "folder too small"
+            elif decided != own_path:
+                why = "photos taken around it"
+            else:
+                why = {decider.rules["unsorted"]: "main folder unclear",
+                       decider.review: "sub-folder unclear"}.get(path, "own scores")
+            entry.update(index=i, folder=path, why=why)
+            log[i] = entry
     return result
+
+
+def write_log(client_id, rows, log):
+    """Data/reports/folders-<client>.csv: every photo's folder, its own scores and why, to tune
+    folder_rules.json with. Opens in Excel."""
+    import csv  # noqa: PLC0415
+
+    from paths import DATA_DIR  # noqa: PLC0415
+
+    out = DATA_DIR / "reports" / f"folders-{client_id}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cols = ["photo_id", "file", "folder", "why", "main", "main_score", "main_2nd", "main_2nd_score",
+            "sub", "sub_score", "sub_2nd", "sub_2nd_score"]
+    with out.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r, e in zip(rows, log):
+            w.writerow([r[0], Path(r[6] or "").name] + [
+                round(e[c], 3) if isinstance(e.get(c), float) else e.get(c, "") for c in cols[2:]])
+    return out
 
 
 # ---------- database ----------
@@ -413,7 +483,7 @@ def folder_days(assigned, rules):
                 counts[t.date()] = counts.get(t.date(), 0) + 1
         big = sorted(d for d, n in counts.items() if n >= least)
         for photo_id, t in photos:
-            if path == rules["unsorted"] or len(big) < 2 or not t:
+            if path in (rules["unsorted"], review_name(rules)) or len(big) < 2 or not t:
                 day = None
             else:
                 day = min(big, key=lambda d: (abs((d - t.date()).days), d))  # its own day, or the nearest big one
@@ -491,7 +561,7 @@ def rebuild_folders(cur, client_id, assigned, rules):
 
 def classify_client(conn, cur, client_id, model, decider):
     cur.execute(
-        """SELECT id, taken_at, work_path, preview_path, clip_embedding, clip_model
+        """SELECT id, taken_at, work_path, preview_path, clip_embedding, clip_model, path
            FROM photos WHERE client_id = %s AND NOT folder_manual ORDER BY taken_at NULLS LAST, id""",
         (client_id,),
     )
@@ -525,12 +595,18 @@ def classify_client(conn, cur, client_id, model, decider):
             done += len(part)
             print(f"  looked at {done}/{len(has)}", flush=True)
 
-    result = classify(model, decider, vecs, [r[1] for r in rows])
-    for r, (path, conf) in zip(rows, result):
+    log = []
+    result = classify(model, decider, vecs, [r[1] for r in rows], log)
+    for r, (path, conf), e in zip(rows, result, log):
+        sub_score = e.get("sub_score")
         cur.execute(
-            "UPDATE photos SET folder_auto = %s, folder_confidence = %s WHERE id = %s",
-            (path, round(conf, 3), r[0]),
+            "UPDATE photos SET folder_auto = %s, folder_confidence = %s, folder_sub_confidence = %s WHERE id = %s",
+            (path, round(conf, 3), None if sub_score is None else round(sub_score, 3), r[0]),
         )
+    from collections import Counter  # noqa: PLC0415
+
+    print(f"  folders: {dict(Counter(path for path, _ in result).most_common())}")
+    print(f"  scores of every photo: {write_log(client_id, rows, log)}")
     rebuild_folders(cur, client_id, [(r[0], path, r[1]) for r, (path, _) in zip(rows, result)], decider.rules)
 
 

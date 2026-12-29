@@ -76,6 +76,10 @@ The original photos (the folder you import, a memory card on D:, ...) are only r
 `Clients/<client>/` is built by `ai/client_folders.py` from the database:
 
 - One folder per event that has photos (`Gaye Holud/`, `Wedding/`, ..., `Unsorted/`), RAW files next to their JPG.
+- **Review/** holds photos whose sub-folder was unclear: the best sub-folder scored under its limit
+  (`sub_min_confidence` in `ai/folder_rules.json`: 0.50, Biday 0.85), so the photo is not put into the closest one.
+  Every photo's folder, scores and reason are written to `Data/reports/folders-<client>.csv` after **Sorting into
+  folders**: open it in Excel to tune the limits.
 - Photos on the same drive as `Clients/` are **hard links** (no extra space); photos from another drive (D:, a card)
   are **copies checked with SHA-256**. The space needed is checked first; with too little free space nothing changes.
 - `People/<name>/` holds hard links to the person's photos. Renaming a person renames the folder.

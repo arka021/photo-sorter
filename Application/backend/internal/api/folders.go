@@ -238,7 +238,7 @@ func readFolderRules(file string) ([]string, error) {
 	}
 	var rules struct {
 		Categories       json.RawMessage
-		Others, Unsorted string
+		Others, Unsorted, Review string
 	}
 	if err := json.Unmarshal(data, &rules); err != nil {
 		return nil, err
@@ -266,7 +266,8 @@ func readFolderRules(file string) ([]string, error) {
 		}
 		names = append(names, main+"/"+cmp.Or(rules.Others, "others"))
 	}
-	return append(names, cmp.Or(rules.Unsorted, "unsorted")), nil
+	// review: photos whose sub-folder was unclear (classify_events.py); unsorted stays last
+	return append(names, cmp.Or(rules.Review, "review"), cmp.Or(rules.Unsorted, "unsorted")), nil
 }
 
 // orderedKeys: the keys of a JSON object in file order (a Go map has no order), without the
