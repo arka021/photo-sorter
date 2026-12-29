@@ -32,6 +32,7 @@ type Config struct {
 	Host      string // 127.0.0.1 on purpose: this app can run scripts and open files
 	Port      int
 	GuestPort int
+	GuestHost string // GUEST_HOST: 0.0.0.0 lets phones on the same Wi-Fi reach the guest app
 
 	DBHost, DBName, DBUser, DBPassword string
 	DBPort                             int
@@ -117,6 +118,7 @@ func Load() (*Config, error) {
 	}
 	c.Python = env("PYTHON", venv)
 	c.Host = env("WEB_HOST", "127.0.0.1")
+	c.GuestHost = env("GUEST_HOST", "127.0.0.1")
 	c.DBHost = env("POSTGRES_HOST", "localhost")
 	c.DBName = env("POSTGRES_DB", "photo_sorter")
 	c.DBUser = env("POSTGRES_USER", "photo")

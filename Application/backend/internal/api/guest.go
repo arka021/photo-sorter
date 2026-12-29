@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -33,6 +34,39 @@ func tunnelAddress() string {
 		}
 	}
 	return ""
+}
+
+// wifiAddress is the guest app's address for phones on the same Wi-Fi, when no tunnel runs:
+// only when GUEST_HOST in .env lets other devices in (0.0.0.0, or this PC's own network address).
+// The phone uses its normal camera there (a live camera needs https), so the selfie still works.
+func (s *Server) wifiAddress() string {
+	host := s.cfg.GuestHost
+	if host != "0.0.0.0" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsPrivate() {
+			return ""
+		}
+		return fmt.Sprintf("http://%s:%d", ip, s.cfg.GuestPort)
+	}
+	// the address this PC uses on its network (a UDP "connection" sends nothing)
+	conn, err := net.Dial("udp4", "192.0.2.1:9")
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	ip := conn.LocalAddr().(*net.UDPAddr).IP
+	if !ip.IsPrivate() {
+		return ""
+	}
+	return fmt.Sprintf("http://%s:%d", ip, s.cfg.GuestPort)
+}
+
+// phoneAddress is where the QR code points: the tunnel (https, anywhere) or else the Wi-Fi address
+func (s *Server) phoneAddress() string {
+	if t := tunnelAddress(); t != "" {
+		return t
+	}
+	return s.wifiAddress()
 }
 
 func (s *Server) guestAppRunning() bool {
@@ -60,7 +94,7 @@ func (s *Server) getGuestEvents(w http.ResponseWriter, r *http.Request) error {
 	running := make(chan bool, 1)
 	go func() { running <- s.guestAppRunning() }()
 	tunnel := tunnelAddress()
-	return ok(w, J{"events": events, "tunnel": strOrNil(tunnel),
+	return ok(w, J{"events": events, "tunnel": strOrNil(tunnel), "wifi": strOrNil(s.wifiAddress()),
 		"guestApp": J{"running": <-running, "local": fmt.Sprintf("http://127.0.0.1:%d", s.cfg.GuestPort)}})
 }
 
@@ -127,9 +161,9 @@ func (s *Server) postGuestQR(w http.ResponseWriter, r *http.Request) error {
 	if !slugRE.MatchString(slug) {
 		return fail(400, "Not a valid event")
 	}
-	base := tunnelAddress()
+	base := s.phoneAddress()
 	if base == "" {
-		return fail(409, "The tunnel is not running, so phones cannot reach the guest page. Start it first.")
+		return fail(409, "Phones cannot reach the guest page yet: start the tunnel, or set GUEST_HOST=0.0.0.0 in .env for phones on the same Wi-Fi.")
 	}
 	if _, err := s.runScript(s.cfg.GuestAppDir, time.Minute, "make_qr.py", slug, base); err != nil {
 		return err

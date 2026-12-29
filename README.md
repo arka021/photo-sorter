@@ -149,6 +149,10 @@ downloads their own photos: one by one, or the selected ones as a ZIP, original 
 1. **Guest QR** (left menu): **Make QR code** for a client. One client = one event; guests only find photos of that client.
 2. Start the guest app and the tunnel (the page shows the commands), then show, print or download the code.
    A quick tunnel gets a new address at every start, so make the printed code after starting it.
+3. **Without a tunnel (same Wi-Fi):** set `GUEST_HOST=0.0.0.0` in `Application/.env` and restart. When no tunnel runs,
+   the code points to this PC's Wi-Fi address (`http://192.168.x.x:8000`): only phones on the same Wi-Fi get in, and they
+   take the selfie with their normal camera. Windows Firewall must allow port 8000 from the local network (once, as admin):
+   `netsh advfirewall firewall add rule name="Photo Sorter guest app" dir=in action=allow protocol=TCP localport=8000 remoteip=localsubnet`
 
 - Every thumbnail and download is checked on the server: a guest only gets photos matched to their own selfie. The
   session is a random key in a cookie and ends after 24 hours; the database only has its hash.

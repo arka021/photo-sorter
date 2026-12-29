@@ -3,8 +3,8 @@ import { api, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
 
 // ---------- Guest QR: the code guests scan to find their photos (guest_app/) ----------
-// Shows each guest event's QR code, made for the tunnel's current https address
-// (guest_app/make_qr.py). Click the code to show it full screen for phones to scan.
+// Shows each guest event's QR code, made for the tunnel's current https address, or else for this
+// PC's Wi-Fi address (GUEST_HOST=0.0.0.0) for phones on the same Wi-Fi (guest_app/make_qr.py). Click the code to show it full screen for phones to scan.
 
 export default function GuestQRPage() {
   const status = useApi('/api/guest/events');
@@ -19,6 +19,7 @@ export default function GuestQRPage() {
   const data = status.data;
   const events = data?.events || [];
   const guestDir = `${health.data?.root || '<project folder>'}\\Application\\guest_app`;
+  const phone = data?.tunnel || data?.wifi; // where phones open the guest page
 
   useEffect(() => {
     if (!slug && events.length) setSlug(events[0].slug);
@@ -38,11 +39,11 @@ export default function GuestQRPage() {
     }
   };
 
-  // a QR for the chosen event as soon as the tunnel is known
+  // a QR for the chosen event as soon as the phone address is known
   useEffect(() => {
-    if (slug && data?.tunnel) make(slug);
+    if (slug && phone) make(slug);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, data?.tunnel]);
+  }, [slug, phone]);
 
   useEffect(() => {
     if (!big) return undefined;
@@ -80,11 +81,21 @@ export default function GuestQRPage() {
             <b>Tunnel for phones</b>
             <span>{data.tunnel || 'not running'}</span>
           </div>
-          {(!data.guestApp.running || !data.tunnel) && (
+          <div className={`guest-dot ${data.wifi ? 'ok' : 'bad'}`}>
+            <b>Same Wi-Fi</b>
+            <span>{data.wifi || 'off (GUEST_HOST=0.0.0.0 in .env turns it on)'}</span>
+          </div>
+          {data.wifi && !data.tunnel && (
+            <div className="guest-help">
+              The QR code is for <b>phones on the same Wi-Fi</b> as this PC. They take the selfie with their normal camera.
+              For guests anywhere, start the tunnel: <pre>cloudflared tunnel --url http://localhost:{new URL(data.guestApp.local).port}</pre>
+            </div>
+          )}
+          {(!data.guestApp.running || !phone) && (
             <div className="guest-help">
               <b>Start what is missing</b> (each line in its own PowerShell window), keep the windows open, then press <i>Check again</i>:
               {!data.guestApp.running && <pre>{`cd "${guestDir}"; ..\\ai\\venv\\Scripts\\python.exe main.py`}</pre>}
-              {!data.tunnel && <pre>cloudflared tunnel --url http://localhost:{new URL(data.guestApp.local).port}</pre>}
+              {!phone && <pre>cloudflared tunnel --url http://localhost:{new URL(data.guestApp.local).port}</pre>}
             </div>
           )}
         </div>
@@ -121,14 +132,16 @@ export default function GuestQRPage() {
                   <a className="btn" href={qr.image} download={`${slug}-qr.png`}><Icon name="download" size={16} /> Download</a>
                   <a className="btn" href={qr.link} target="_blank" rel="noreferrer"><Icon name="external" size={16} /> Open</a>
                 </div>
-                <p className="muted small">The tunnel address changes when the tunnel restarts; this page then makes a new code by itself.</p>
+                <p className="muted small">{data?.tunnel
+                  ? 'The tunnel address changes when the tunnel restarts; this page then makes a new code by itself.'
+                  : 'Only phones on the same Wi-Fi as this PC can open this link. On another Wi-Fi the address changes; this page then makes a new code.'}</p>
               </>
             )}
             {error && <div className="form-error">{error}</div>}
           </div>
           <button className="guest-qr-img" onClick={() => qr && setBig(true)} disabled={!qr} title="Click to show full screen">
             {qr ? <img src={qr.image} alt={`QR code for ${qr.link}`} />
-              : <span className="muted">{making ? 'Making the QR code…' : data?.tunnel ? '' : 'Start the tunnel to get a QR code'}</span>}
+              : <span className="muted">{making ? 'Making the QR code…' : phone ? '' : 'Start the tunnel to get a QR code'}</span>}
           </button>
         </div>
       )}

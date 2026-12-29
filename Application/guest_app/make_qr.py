@@ -6,12 +6,15 @@ Make the QR code of an event: guests scan it with their phone camera and the eve
     e.g. .\\ai\\venv\\Scripts\\python.exe guest_app\\make_qr.py test https://some-words.trycloudflare.com --open
 
 Saves Data/guest/qr/<slug>.png (the QR with the event name under it) and prints the link.
---open shows the picture straight away. The address must be https: phone cameras only open
-in the browser on https pages (localhost works only on the PC itself).
+--open shows the picture straight away. The address is the tunnel's https address, or this PC's
+address on the Wi-Fi (http://192.168.x.x:8000, GUEST_HOST=0.0.0.0 in .env): there only phones on the
+same Wi-Fi get in, and they take the selfie with their normal camera (a live camera needs https).
 """
 
+import ipaddress
 import os
 import sys
+from urllib.parse import urlsplit
 from pathlib import Path
 
 import qrcode
@@ -32,13 +35,23 @@ def font(size):
     return ImageFont.load_default(size)
 
 
+def wifi_address(url):
+    """http://<private network address>:<port>, which only phones on the same Wi-Fi can open"""
+    parts = urlsplit(url)
+    try:
+        ip = ipaddress.ip_address(parts.hostname or "")
+    except ValueError:
+        return False
+    return parts.scheme == "http" and ip.is_private and not ip.is_loopback  # localhost: only this PC
+
+
 def make(slug, base_url):
     event = db.get_event(slug)
     if not event:
         sys.exit(f"No guest event with slug '{slug}' (see the guest_events table)")
     base_url = base_url.rstrip("/")
-    if not base_url.startswith("https://"):
-        sys.exit("Give the https address (the phone camera does not work on http)")
+    if not (base_url.startswith("https://") or wifi_address(base_url)):
+        sys.exit("Give the tunnel's https address, or http://<this PC's Wi-Fi address>:<port>")
     link = f"{base_url}/event/{slug}"
 
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=14, border=4)
