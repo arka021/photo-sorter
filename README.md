@@ -59,6 +59,10 @@ The original photos (the folder you import, a memory card on D:, ...) are only r
    The database is started from `Application/` (`cd Application`, then `docker compose up -d`).
    Guest selfie app: `cd Application/guest_app`, then `../ai/venv/Scripts/python.exe main.py`.
 
+   **All in one:** once the database container exists, `cd Application`, then `npm start`. It starts the database,
+   builds the page and the server, and runs the server and the guest app until Ctrl+C
+   (`npm run start:no-guest` leaves the guest app out).
+
    Open http://127.0.0.1:3000 and click **Import folder**: give the client a name, pick the photo folder,
    and every step runs on its own (reading photo details, previews, duplicates, events, labels, faces, people, blur and eyes, best photos).
    Then, on the client's page:
