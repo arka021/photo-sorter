@@ -13,3 +13,6 @@ facenet-pytorch
 # opencv-python or opencv-python-headless too would overwrite the same cv2 files.
 opencv-contrib-python
 mediapipe>=1.5.0
+# group_similar.py: the small CLIP picture model (sim_clip.py) runs as ONNX on the CPU
+onnxruntime>=1.20
+onnx>=1.16

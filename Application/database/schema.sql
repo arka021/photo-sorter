@@ -165,6 +165,8 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS best_score REAL;      -- 0 to 100, c
 -- The best photo of a group = picked_best first, then the highest best_score.
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS picked_best BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS faces_min_px INT;     -- smallest face size the faces were looked for at (scan_faces.py --add-missed)
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS sim_embedding REAL[];  -- small CLIP picture vector for similar photos (ai/sim_clip.py)
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS sim_model TEXT;        -- which model made sim_embedding
 CREATE INDEX IF NOT EXISTS idx_photos_similar ON photos(similar_group);
 
 -- Best Photos group: one per client, the starting point for albums (web app).

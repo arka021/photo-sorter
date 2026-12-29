@@ -53,7 +53,7 @@ var steps = []step{
 	{ID: "cluster", Script: "cluster_faces.py", Title: "Grouping people", Detail: "Faces with similar fingerprints become the same person; two faces in one photo never do. People keep their number, name and guest."},
 	{ID: "guests", Script: "../guest_app/link_guests.py", Title: "Linking guests", Detail: "Look again for guests (Guest QR) that no person was found for yet. A clear match gets the guest's name; the rest waits on the Guests page."},
 	{ID: "quality", Script: "quality_check.py", Title: "Checking blur and eyes", Detail: `Score how sharp each photo is (OpenCV) and whether eyes are closed (MediaPipe), for the Review page. Run it again after "Finding faces".`},
-	{ID: "similar", Script: "group_similar.py", Title: "Picking the best photos", Detail: `Group burst shots (alike and at most 5 seconds apart; without a capture time: almost the same picture) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.`},
+	{ID: "similar", Script: "group_similar.py", Title: "Picking the best photos", Detail: `Group burst shots (alike and at most 5 seconds apart, or the same picture by a small CLIP model and at most a minute apart; without a capture time: almost the same picture) and score them: sharpness, then open eyes, then exposure. Your own "Make best" choices are kept.`},
 	{ID: "organize", Script: "client_folders.py", Title: "Building client folders", Detail: "Clients/<client>/<event>/: hard links from the same drive, checked copies from another drive (free space checked first); People/<person>/ as hard links. The source files are only read."},
 }
 

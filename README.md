@@ -110,7 +110,12 @@ run **Checking blur and eyes** in Settings. The eye model (4 MB) is downloaded t
 
 The **Similar** tab on a client's page groups burst shots and marks one **Best photo** in each group.
 
-- Photos are grouped when they look alike **and** were taken at most 5 seconds apart. Photos without a capture time
+- Photos are grouped when they look alike **and** were taken at most 5 seconds apart, **or** when a small CLIP picture
+  model (ViT-B-32 as ONNX on the CPU, `ai/sim_clip.py`; vectors kept in `photos.sim_embedding`) finds them at least
+  `SIMILAR_CLIP` (0.94) alike and they were taken at most `SIMILAR_CLIP_SECONDS` (60) apart. This finds the same shot
+  taken again a bit later or zoomed. Compare old and new groups without saving anything:
+  `cd Application/ai`, then `venv\Scripts\python.exe group_similar.py --client <id> --compare`
+  (numbers, and pictures in `Data/reports/similar-compare-<id>.html`); `--no-clip` groups the old way. Photos without a capture time
   (WhatsApp removes it) are grouped when the pictures are almost the same: `CLIP_SAME` and `CLIP_AND_PHASH`.
 - The score (0 to 100) compares photos inside one group: sharpness 60 (on faces if there are any), open eyes 25,
   exposure 15.
@@ -214,3 +219,5 @@ cd Application/frontend && npm run dev
 | `MATCH_PERSON` | `0.78` | guest app: the selfie is clearly this person (best face this alike) ... |
 | `MATCH_PERSON_GAP` | `0.08` | ... and no other person comes this close; then that person's photos are added |
 | `MATCH_PERSON_FLOOR` | `0.60` | ... if their face is at least this alike (side views, small faces in groups) |
+| `SIMILAR_CLIP`, `SIMILAR_CLIP_SECONDS` | `0.94`, `60` | similar photos: small CLIP likeness and the most seconds apart |
+| `SIMILAR_BATCH` | `32` | similar photos: photos per batch for the picture vectors |

@@ -4,6 +4,11 @@ Only the database is written: photos are never moved, changed or deleted.
 
 Which photos belong together:
 - taken at most BURST_SECONDS apart AND looking alike (phash from analyze_photos.py)
+- second check, the picture itself (small CLIP model, sim_clip.py, vectors cached in
+  photos.sim_embedding): taken at most SIMILAR_CLIP_SECONDS apart AND at least SIMILAR_CLIP alike.
+  phash misses the same shot taken again a bit later, zoomed, or with people moving: on 1299 dolon
+  photos, of the pairs 0.95+ alike within a minute only 2 in 3 were grouped, 0.93-0.95 only 1 in 3.
+  Looked at: 0.94+ within a minute is the same moment; 0.91-0.93 is the same place, another moment.
 - photos without a capture time (WhatsApp removes it) can't be checked like that. For them:
   the groups of find_duplicates.py (exact copies and near-identical photos), and photos whose
   picture fingerprint (clip_embedding from classify_events.py) is nearly the same
@@ -19,9 +24,14 @@ Run it after find_duplicates.py and quality_check.py.
 Usage (from the ai folder, venv active):
     python group_similar.py               # every client
     python group_similar.py --client 3    # one client
+    python group_similar.py --client 3 --compare   # old (phash only) vs new groups, nothing saved:
+                                                   # numbers + Data/reports/similar-compare-<client>.html
+    python group_similar.py --no-clip     # phash only, as before
 """
 
 import math
+import os
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -45,6 +55,39 @@ CLIP_AND_PHASH = 0.90 # this alike is enough if the phash distance is at most SI
 WEIGHTS = {"sharp": 60, "eyes": 25, "exposure": 15}
 EYES_OPEN = 0.3       # blink score up to here = open (full points)
 EYES_CLOSED = 0.6     # from here = closed (no points)
+SIM_BATCH = int(os.getenv("SIMILAR_BATCH", "32"))  # photos per batch for the picture vectors
+SIM_CLIP = float(os.getenv("SIMILAR_CLIP", "0.94"))  # small-CLIP likeness that makes two photos similar
+SIM_SECONDS = float(os.getenv("SIMILAR_CLIP_SECONDS", "60"))  # ... if taken at most this far apart
+
+
+def fill_sim_vectors(conn, client_id, batch=None):
+    """The small CLIP vector (sim_clip.py) of every photo that has none from this model yet, from the
+    512 px preview, BATCH photos at a time; each batch is saved, so a stopped run goes on from there.
+    The model is loaded once, and only when there is something to do."""
+    import sim_clip  # noqa: PLC0415
+
+    batch = batch or SIM_BATCH
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, preview_path FROM photos WHERE preview_path IS NOT NULL "
+                    "AND sim_model IS DISTINCT FROM %s AND (%s::int IS NULL OR client_id = %s) ORDER BY id",
+                    (sim_clip.KEY, client_id, client_id))
+        todo = cur.fetchall()
+    if not todo:
+        return
+    print(f"Picture vectors (small CLIP) for {len(todo)} photos")
+    model = sim_clip.load([path for _, path in todo[:4]])
+    for start in range(0, len(todo), batch):
+        part = todo[start:start + batch]
+        vectors = model.vectors([path for _, path in part])
+        with conn, conn.cursor() as cur:
+            for (photo_id, _), v in zip(part, vectors):
+                if v.any():
+                    cur.execute("UPDATE photos SET sim_embedding = %s, sim_model = %s WHERE id = %s",
+                                ([round(float(x), 6) for x in v], sim_clip.KEY, photo_id))
+        del vectors
+        done = min(start + batch, len(todo))
+        if done % (batch * 5) == 0 or done == len(todo):
+            print(f"  vectors {done}/{len(todo)}")
 
 
 def exposure(preview_path) -> float:
@@ -76,17 +119,24 @@ def undated_pairs(photos, hashes, at_once=500):
                     yield i, j
 
 
-def find_groups(photos, duplicate_groups):
-    """photos: dicts of one client, ordered by taken_at. Returns lists of 2 or more photos."""
+def find_groups(photos, duplicate_groups, use_clip=True):
+    """photos: dicts of one client, ordered by taken_at. Returns lists of 2 or more photos.
+    use_clip False: phash only (the old way, for --compare and --no-clip)."""
     uf = UnionFind(len(photos))
     hashes = [imagehash.hex_to_hash(p["phash"]) for p in photos]
 
     dated = [i for i, p in enumerate(photos) if p["taken_at"]]
+    longest = max(BURST_SECONDS, SIM_SECONDS if use_clip else 0)
     for n, i in enumerate(dated):
+        vi = photos[i].get("sim") if use_clip else None
         for j in dated[n + 1:]:
-            if (photos[j]["taken_at"] - photos[i]["taken_at"]).total_seconds() > BURST_SECONDS:
+            apart = (photos[j]["taken_at"] - photos[i]["taken_at"]).total_seconds()
+            if apart > longest:
                 break  # sorted by time: the rest is even later
-            if hashes[i] - hashes[j] <= SIMILAR:
+            if apart <= BURST_SECONDS and hashes[i] - hashes[j] <= SIMILAR:
+                uf.union(i, j)
+            elif vi is not None and apart <= SIM_SECONDS and photos[j].get("sim") is not None \
+                    and float(vi @ photos[j]["sim"]) >= SIM_CLIP:
                 uf.union(i, j)
 
     index = {p["id"]: i for i, p in enumerate(photos)}
@@ -132,21 +182,64 @@ def score_group(group):
     return [sum(WEIGHTS[name] * parts[name][i] for name in WEIGHTS) for i in range(len(group))]
 
 
+def compare(photos, duplicate_groups, client_id):
+    """Old (phash only) and new groups side by side, nothing saved: numbers, and an HTML page with
+    the previews of every new group that the old way did not have whole."""
+    import html  # noqa: PLC0415
+
+    from paths import DATA_DIR  # noqa: PLC0415
+
+    old = find_groups(photos, duplicate_groups, use_clip=False)
+    new = find_groups(photos, duplicate_groups, use_clip=True)
+    in_old = {p["id"]: n for n, g in enumerate(old) for p in g}
+    sizes = lambda gs: sorted((len(g) for g in gs), reverse=True)  # noqa: E731
+    print(f"\nold (phash, {BURST_SECONDS} s): {len(old)} groups, {sum(map(len, old))} photos in them, biggest {sizes(old)[:5]}")
+    print(f"new (+ small CLIP >= {SIM_CLIP} within {SIM_SECONDS:.0f} s): {len(new)} groups, "
+          f"{sum(map(len, new))} photos in them, biggest {sizes(new)[:5]}")
+    changed = [g for g in new if len({in_old.get(p["id"]) for p in g}) > 1 or any(p["id"] not in in_old for p in g)]
+    print(f"new groups that are not an old group: {len(changed)}, photos added to groups: "
+          f"{sum(map(len, new)) - sum(map(len, old))}")
+    out = DATA_DIR / "reports" / f"similar-compare-{client_id or 'all'}.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    parts = [f"<h1>Similar photos: old vs new</h1><p>Old: {len(old)} groups, {sum(map(len, old))} photos. "
+             f"New: {len(new)} groups, {sum(map(len, new))} photos. Below: the {len(changed)} new groups the old "
+             "way did not have whole. A coloured border = the photo's old group (none = not grouped before).</p>"]
+    colours = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
+    for k, g in enumerate(changed, 1):
+        cells = []
+        for p in g:
+            n = in_old.get(p["id"])
+            border = "4px solid " + colours[n % len(colours)] if n is not None else "4px dashed #999"
+            when = p["taken_at"].strftime("%H:%M:%S") if p["taken_at"] else "-"
+            cells.append(f'<figure><img src="{Path(p["preview"]).as_uri()}" style="border:{border}">'
+                         f'<figcaption>#{p["id"]} {when}</figcaption></figure>')
+        parts.append(f"<h3>Group {k}: {len(g)} photos</h3><div class=row>{''.join(cells)}</div>")
+    style = ("<style>body{font-family:sans-serif} .row{display:flex;flex-wrap:wrap;gap:6px} figure{margin:0}"
+             " img{height:140px} figcaption{font-size:11px}</style>")
+    out.write_text(f"<!DOCTYPE html><meta charset=utf-8><title>{html.escape(out.stem)}</title>{style}"
+                   + "".join(parts), encoding="utf-8")
+    print(f"Pictures to look at: {out}")
+
+
 def main():
     client_id = client_filter()
+    use_clip = "--no-clip" not in sys.argv
+    comparing = "--compare" in sys.argv
 
     conn = psycopg2.connect(**load_config())
     try:
         # add the new columns to an older database (does nothing if they are there)
         with conn, conn.cursor() as cur:
             cur.execute(SCHEMA.read_text(encoding="utf-8"))
+        if use_clip:
+            fill_sim_vectors(conn, client_id)
 
         with conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT p.id, p.client_id, p.taken_at, p.phash, p.preview_path, p.blur_score, p.blur_source,
                        p.exposure_score, max(greatest(f.blink_left, f.blink_right)),
-                       p.clip_embedding, p.clip_model
+                       p.clip_embedding, p.clip_model, p.sim_embedding, p.sim_model
                 FROM photos p LEFT JOIN faces f ON f.photo_id = p.id
                 WHERE p.phash IS NOT NULL AND (%(client)s::int IS NULL OR p.client_id = %(client)s)
                 GROUP BY p.id ORDER BY p.taken_at NULLS LAST, p.id
@@ -154,8 +247,12 @@ def main():
                 {"client": client_id},
             )
             names = ("id", "client", "taken_at", "phash", "preview", "blur", "blur_source", "exposure", "blink",
-                     "clip", "clip_model")
+                     "clip", "clip_model", "sim", "sim_model")
             photos = [dict(zip(names, row)) for row in cur.fetchall()]
+            import sim_clip  # noqa: PLC0415  (only its model name: the model itself is not loaded here)
+
+            for p in photos:  # vectors of another model can't be compared: left out
+                p["sim"] = np.asarray(p["sim"], np.float32) if p["sim"] and p["sim_model"] == sim_clip.KEY else None
             print(f"Looking for similar photos in {len(photos)} photos")
             if photos and all(p["blur"] is None for p in photos):
                 print("  no blur scores yet: run quality_check.py first for a better choice")
@@ -172,6 +269,12 @@ def main():
 
             cur.execute("SELECT array_agg(photo_id) FROM duplicates GROUP BY group_id")
             duplicate_groups = [row[0] for row in cur.fetchall()]
+            if comparing:
+                for cid in sorted({p["client"] for p in photos}):
+                    print(f"\n== client {cid}")
+                    compare([p for p in photos if p["client"] == cid], duplicate_groups, cid)
+                conn.rollback()  # exposure scores measured above are kept next time anyway
+                return
 
             # start fresh; picked_best (the user's own choice) is not touched
             cur.execute(
@@ -187,7 +290,7 @@ def main():
                 by_client[p["client"]].append(p)
             found = involved = 0
             for own in by_client.values():
-                for group in find_groups(own, duplicate_groups):
+                for group in find_groups(own, duplicate_groups, use_clip):
                     number += 1
                     found += 1
                     involved += len(group)
