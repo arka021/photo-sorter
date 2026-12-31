@@ -168,6 +168,7 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS faces_min_px INT;     -- smallest fa
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS sim_embedding REAL[];  -- small CLIP picture vector for similar photos (ai/sim_clip.py)
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS sim_model TEXT;        -- which model made sim_embedding
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_sub_confidence REAL;  -- the sub-folder's own score (classify_events.py), to tune folder_rules.json
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS folder_scores JSONB;  -- the photo's own best and 2nd best main/sub folder with scores (classify_events.py): Review guesses, ai/tune_folders.py
 CREATE INDEX IF NOT EXISTS idx_photos_similar ON photos(similar_group);
 
 -- Best Photos group: one per client, the starting point for albums (web app).
@@ -297,3 +298,11 @@ SELECT cluster, array_agg(v ORDER BY i) FROM (
     WHERE f.person_cluster IN (SELECT cluster FROM persons EXCEPT SELECT cluster FROM person_anchors)
     GROUP BY f.person_cluster, e.i) x
 GROUP BY cluster;
+
+-- Two people you said are NOT the same person (People tab: "Not the same"): the merge suggestion
+-- for them is not shown again. a < b.
+CREATE TABLE IF NOT EXISTS person_not_same (
+    a  INT NOT NULL REFERENCES persons(cluster) ON DELETE CASCADE,
+    b  INT NOT NULL REFERENCES persons(cluster) ON DELETE CASCADE,
+    PRIMARY KEY (a, b)
+);

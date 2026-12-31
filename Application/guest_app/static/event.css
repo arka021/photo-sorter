@@ -169,3 +169,8 @@ button.link { background: none; border: 0; color: var(--accent); min-height: 40p
 }
 
 [hidden] { display: none !important; }
+
+/* WhatsApp: share the selected photos (phones that can share files), and the event link */
+button.whatsapp { background: #25d366; border-color: #25d366; color: #fff; margin-top: 8px; }
+.invite { display: block; text-align: center; color: #128c4a; font-weight: 500; margin: 14px 0 4px; text-decoration: none; }
+.invite::before { content: "\1F4AC  "; }

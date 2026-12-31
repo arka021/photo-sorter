@@ -1,10 +1,12 @@
 // `npm start` in Application/: runs the whole Photo Sorter on this PC.
-//  1. starts the database container (photo-sorter-db, Docker Desktop must be open)
+//  1. the database: nothing to do when it already answers (a PostgreSQL installed without Docker,
+//     database/setup_local_postgres.ps1); else starts the container photo-sorter-db, and Docker
+//     Desktop first when it is closed
 //  2. builds the web page (frontend/) and the Go server (backend/)
 //  3. runs the server (http://127.0.0.1:3000) and the guest app (port 8000) until Ctrl+C
 // `npm start -- --no-guest` leaves the guest app out.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,9 +27,9 @@ function run(title, cmd, args, cwd) {
   if (r.status !== 0) fail(`${title} failed (exit code ${r.status})`);
 }
 
-function portBusy(port) {
+function portBusy(port, host = '127.0.0.1') {
   return new Promise((resolve) => {
-    const s = net.connect({ host: '127.0.0.1', port });
+    const s = net.connect({ host, port });
     s.once('connect', () => { s.destroy(); resolve(true); });
     s.once('error', () => resolve(false));
   });
@@ -43,15 +45,57 @@ function findGo() {
 }
 
 // 1. database
-const docker = spawnSync('docker', ['start', 'photo-sorter-db'], { encoding: 'utf8' });
-if (docker.error || docker.status !== 0) {
-  const why = (docker.stderr || docker.error?.message || '').trim();
-  if (/no such container/i.test(why)) {
+// POSTGRES_HOST / POSTGRES_PORT from .env (only these two are read here)
+const env = {};
+try {
+  for (const line of readFileSync(path.join(here, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*(POSTGRES_HOST|POSTGRES_PORT)\s*=\s*(.*?)\s*$/);
+    if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+} catch { /* no .env: the defaults */ }
+const dbHost = !env.POSTGRES_HOST || env.POSTGRES_HOST === 'localhost' ? '127.0.0.1' : env.POSTGRES_HOST;
+const dbPort = Number(env.POSTGRES_PORT || 5432);
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+// Docker Desktop's usual places on Windows (installed for all users, or for this user only)
+function openDockerDesktop() {
+  const places = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'DockerDesktop', 'Docker Desktop.exe'),
+  ];
+  const exe = places.find((p) => existsSync(p));
+  if (!exe) return false;
+  console.log('[start] Opening Docker Desktop (it was closed) ...');
+  spawn(exe, [], { detached: true, stdio: 'ignore' }).unref();
+  return true;
+}
+
+async function startContainer() {
+  let r = spawnSync('docker', ['start', 'photo-sorter-db'], { encoding: 'utf8' });
+  if (r.error) {
+    fail(`The database does not answer on ${dbHost}:${dbPort}, and Docker is not installed.\n`
+      + '        Start your PostgreSQL service, or install Docker Desktop (see README: "PostgreSQL without Docker").');
+  }
+  const why = () => (r.stderr || '').trim();
+  if (r.status !== 0 && /no such container/i.test(why())) {
     fail('The database container does not exist yet. Create it once with: docker compose up -d');
   }
-  fail(`The database could not start. Is Docker Desktop open?\n        ${why}`);
+  if (r.status !== 0 && win && /pipe|daemon|connect/i.test(why()) && openDockerDesktop()) {
+    for (let i = 0; i < 60 && r.status !== 0; i++) { // up to about 3 minutes
+      await sleep(3000);
+      r = spawnSync('docker', ['start', 'photo-sorter-db'], { encoding: 'utf8' });
+    }
+  }
+  if (r.status !== 0) fail(`The database could not start. Is Docker Desktop open?\n        ${why()}`);
 }
-console.log('[start] Database is running (photo-sorter-db)');
+
+if (await portBusy(dbPort, dbHost)) {
+  console.log(`[start] Database is answering on ${dbHost}:${dbPort}`);
+} else {
+  await startContainer();
+  for (let i = 0; i < 20 && !(await portBusy(dbPort, dbHost)); i++) await sleep(500);
+  console.log('[start] Database is running (photo-sorter-db)');
+}
 
 // 2. builds. npm runs through node itself (npm on Windows is a .cmd file, which needs a shell)
 const besideNode = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');

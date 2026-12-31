@@ -1,0 +1,14 @@
+# Permanent Cloudflare tunnel for the GUEST APP ONLY (port 8000): one fixed https address that
+# never changes, so printed QR codes keep working. Needs a free Cloudflare account and a domain
+# whose DNS is on Cloudflare. Steps are in README.md ("Permanent guest address").
+#
+# Copy this file to %USERPROFILE%\.cloudflared\config.yml and fill in the two <...> parts.
+# NEVER add the web app (port 3000) here: it can run scripts and open files on this PC.
+
+tunnel: <TUNNEL-ID>                       # printed by: cloudflared tunnel create photo-guests
+credentials-file: C:\Users\<you>\.cloudflared\<TUNNEL-ID>.json
+
+ingress:
+  - hostname: photos.example.com          # your address; also put https://photos.example.com in .env as GUEST_PUBLIC_URL
+    service: http://127.0.0.1:8000        # the guest app, nothing else
+  - service: http_status:404              # every other name: nothing

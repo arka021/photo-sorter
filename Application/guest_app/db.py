@@ -22,7 +22,7 @@ import psycopg2  # noqa: E402  (imported after the sys.path line on purpose)
 import psycopg2.extras  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 from scan_exif import load_config  # noqa: E402  same settings as every ai/ script
-from paths import DATA_DIR, ENV_FILE, GUEST_DIR, PREVIEW_DIR  # noqa: E402,F401  folders (ai/paths.py)
+from paths import DATA_DIR, ENV_FILE, GUEST_DIR, PREVIEW_DIR, WORK_DIR  # noqa: E402,F401  folders (ai/paths.py)
 
 load_dotenv(ENV_FILE)  # now, so GUEST_PORT, STUDIO_NAME, ... are there as soon as db is imported
 

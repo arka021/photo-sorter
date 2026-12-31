@@ -3,12 +3,14 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, deleteClient, fmtBytes, fmtDay, fmtNum, folderMain, labelText, labelTone, plural, previewUrl, useApi } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import Loader from '../components/Loader.jsx';
+import MergeSuggestions from '../components/MergeSuggestions.jsx';
 import PeopleGrid, { PeopleSearch } from '../components/PeopleGrid.jsx';
 import { Lightbox, Thumb } from '../components/PhotoGrid.jsx';
 import { useJob } from '../jobs.jsx';
 import { AlbumsTab } from './Albums.jsx';
 import { blurParam, ReviewTab, UncheckedNotice, useReview } from './Review.jsx';
 import { BackupTab } from './Backup.jsx';
+import { checkCount, FolderCheckTab } from './FolderCheck.jsx';
 import { SimilarTab, useSimilar } from './Similar.jsx';
 
 export default function ClientPage() {
@@ -68,6 +70,7 @@ export default function ClientPage() {
         const imported = c.photos + c.backups + c.review_backups + c.similar_backups;
         const tabs = [
           ['events', 'Events', c.events.length],
+          ['check', 'Check folders', checkCount(c)],
           ['people', 'People', c.people],
           ['duplicates', 'Duplicates', c.dup_groups],
           ['similar', 'Similar', similar.state.data?.groups.length],
@@ -123,6 +126,7 @@ export default function ClientPage() {
               </div>
             )}
             {tab === 'events' && <EventsTab client={c} onChanged={reload} />}
+            {tab === 'check' && <FolderCheckTab key={id} client={c} onChanged={reload} />}
             {tab === 'people' && <PeopleTab clientId={c.id} refresh={finished} />}
             {tab === 'duplicates' && <DuplicatesTab clientId={c.id} onChanged={reload} />}
             {tab === 'similar' && (
@@ -222,6 +226,7 @@ function PeopleTab({ clientId, refresh }) {
   return (
     <>
       <PeopleSearch onSearch={setQ} />
+      <MergeSuggestions clientId={clientId} refresh={refresh} onChanged={reload} />
       <Loader state={people}>
         {(list) => <PeopleGrid people={list} empty={q ? `Nobody found for “${q}”.` : "No faces found in this client's photos."} />}
       </Loader>

@@ -61,8 +61,12 @@ func (s *Server) wifiAddress() string {
 	return fmt.Sprintf("http://%s:%d", ip, s.cfg.GuestPort)
 }
 
-// phoneAddress is where the QR code points: the tunnel (https, anywhere) or else the Wi-Fi address
+// phoneAddress is where the QR code points: the permanent tunnel's fixed address (GUEST_PUBLIC_URL),
+// else a quick tunnel (https, anywhere, a new address each time), else the Wi-Fi address
 func (s *Server) phoneAddress() string {
+	if s.cfg.GuestPublicURL != "" {
+		return s.cfg.GuestPublicURL
+	}
 	if t := tunnelAddress(); t != "" {
 		return t
 	}
@@ -93,7 +97,10 @@ func (s *Server) getGuestEvents(w http.ResponseWriter, r *http.Request) error {
 	}
 	running := make(chan bool, 1)
 	go func() { running <- s.guestAppRunning() }()
-	tunnel := tunnelAddress()
+	tunnel := s.cfg.GuestPublicURL
+	if tunnel == "" {
+		tunnel = tunnelAddress()
+	}
 	return ok(w, J{"events": events, "tunnel": strOrNil(tunnel), "wifi": strOrNil(s.wifiAddress()),
 		"guestApp": J{"running": <-running, "local": fmt.Sprintf("http://127.0.0.1:%d", s.cfg.GuestPort)}})
 }

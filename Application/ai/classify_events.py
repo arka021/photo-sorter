@@ -490,6 +490,19 @@ def classify(model, decider, vecs, times, log=None):
     return result
 
 
+SCORE_KEYS = ("main", "main_score", "main_2nd", "main_2nd_score", "sub", "sub_score", "sub_2nd", "sub_2nd_score")
+
+
+def score_json(entry):
+    """folder_scores of a photo: its own best and 2nd best main and sub folder with their scores
+    (None for a photo that could not be opened). The Review tab offers them as guesses, and
+    tune_folders.py compares them with the folders you picked by hand."""
+    import json  # noqa: PLC0415
+
+    found = {k: (round(entry[k], 3) if isinstance(entry.get(k), float) else entry.get(k)) for k in SCORE_KEYS if entry.get(k) is not None}
+    return json.dumps(found) if found.get("main") else None
+
+
 def write_log(client_id, rows, log):
     """Data/reports/folders-<client>.csv: every photo's folder, its own scores and why, to tune
     folder_rules.json with. Opens in Excel."""
@@ -648,14 +661,32 @@ def classify_client(conn, cur, client_id, model, decider):
     for r, (path, conf), e in zip(rows, result, log):
         sub_score = e.get("sub_score")
         cur.execute(
-            "UPDATE photos SET folder_auto = %s, folder_confidence = %s, folder_sub_confidence = %s WHERE id = %s",
-            (path, round(conf, 3), None if sub_score is None else round(sub_score, 3), r[0]),
+            "UPDATE photos SET folder_auto = %s, folder_confidence = %s, folder_sub_confidence = %s, folder_scores = %s WHERE id = %s",
+            (path, round(conf, 3), None if sub_score is None else round(sub_score, 3), score_json(e), r[0]),
         )
     from collections import Counter  # noqa: PLC0415
 
     print(f"  folders: {dict(Counter(path for path, _ in result).most_common())}")
     print(f"  scores of every photo: {write_log(client_id, rows, log)}")
     rebuild_folders(cur, client_id, [(r[0], path, r[1]) for r, (path, _) in zip(rows, result)], decider.rules)
+    score_hand_sorted(cur, client_id, model, decider)
+
+
+def score_hand_sorted(cur, client_id, model, decider):
+    """folder_scores also for the photos you moved by hand (they keep their folder): tune_folders.py
+    compares the model's scores with your choice. Only photos whose vector is there already."""
+    cur.execute(
+        "SELECT id, clip_embedding FROM photos WHERE client_id = %s AND folder_manual AND clip_embedding IS NOT NULL AND clip_model = %s",
+        (client_id, model.key),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return
+    probs = model.probs([np.asarray(r[1], dtype=np.float32) for r in rows])
+    for (photo_id, _), p in zip(rows, probs):
+        cur.execute("UPDATE photos SET folder_scores = %s WHERE id = %s",
+                    (score_json(dict(zip(SCORE_KEYS, decider.scores(p)))), photo_id))
+    print(f"  scores kept for {len(rows)} photos you sorted by hand")
 
 
 def main():

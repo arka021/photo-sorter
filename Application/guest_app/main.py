@@ -53,6 +53,7 @@ import security
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 PREVIEW_DIR = db.PREVIEW_DIR.resolve()  # the photo sorter's 512 px copies (Data/previews)
+WORK_DIR = db.WORK_DIR.resolve()        # its upright 1600 px copies (Data/work): for sharing
 
 GUEST_HOST = os.getenv("GUEST_HOST", "127.0.0.1")
 GUEST_PORT = int(os.getenv("GUEST_PORT", "8000"))
@@ -150,7 +151,7 @@ def message_page(status, message):
 def my_photos(guest, extra="", params=()):
     """Photos matched for THIS guest and still belonging to the event's client, best first."""
     return db.fetch_all(
-        "SELECT p.id, p.preview_path, p.path, p.client_file FROM guest_matches m "
+        "SELECT p.id, p.preview_path, p.work_path, p.path, p.client_file FROM guest_matches m "
         "JOIN photos p ON p.id = m.photo_id JOIN guest_events e ON e.id = %s AND e.client_id = p.client_id "
         f"WHERE m.guest_id = %s {extra} ORDER BY m.similarity DESC, p.id",
         (guest["event_id"], guest["id"], *params),
@@ -277,6 +278,38 @@ def guest_download(request: Request, slug: str, photo_id: int):
     if not file:
         return message_page(404, "This photo is not available right now. Please ask the studio.")
     return FileResponse(file, filename=file.name, headers={"Cache-Control": "no-store"})
+
+
+SHARE_SIDE = 1600  # WhatsApp makes photos about this size anyway
+
+
+@app.get("/api/event/{slug}/photos/{photo_id}/share")
+def guest_share(request: Request, slug: str, photo_id: int):
+    """A photo for WhatsApp and the like, 1600 px: quick to send from a phone. The upright work
+    copy when there is one; else made from the original in memory (nothing is written); else the
+    512 px preview (a RAW original that cannot be read here)."""
+    photo = my_photo(request, slug, photo_id)
+    name = Path(photo["path"] or f"photo-{photo_id}").stem + ".jpg"
+    headers = {"Cache-Control": "no-store", "Content-Disposition": f'inline; filename="{name}"'}
+    work = Path(photo["work_path"]).resolve() if photo["work_path"] else None
+    if work and work.parent == WORK_DIR and work.is_file():
+        return FileResponse(work, media_type="image/jpeg", headers=headers)
+    file = original_file(photo)
+    if file:
+        try:
+            with Image.open(file) as img:
+                img.draft("RGB", (SHARE_SIDE, SHARE_SIDE))  # JPEG: decode at a smaller size, much quicker
+                small = ImageOps.exif_transpose(img).convert("RGB")
+            small.thumbnail((SHARE_SIDE, SHARE_SIDE), Image.LANCZOS)
+            out = io.BytesIO()
+            small.save(out, "JPEG", quality=88)
+            return Response(out.getvalue(), media_type="image/jpeg", headers=headers)
+        except (UnidentifiedImageError, OSError):
+            pass
+    preview = Path(photo["preview_path"]).resolve() if photo["preview_path"] else None
+    if preview and preview.parent == PREVIEW_DIR and preview.is_file():
+        return FileResponse(preview, media_type="image/jpeg", headers=headers)
+    raise HTTPException(404, "This photo is not available right now. Please ask the studio.")
 
 
 @app.post("/api/event/{slug}/selection")

@@ -79,7 +79,7 @@ func (s *Server) getPhotos(w http.ResponseWriter, r *http.Request) error {
 	}
 	rows, err := query(r.Context(), pool, fmt.Sprintf(`
 		SELECT p.id, p.path, p.taken_at, p.width, p.height, p.file_size, p.event_id,
-		       p.preview_path IS NOT NULL AS has_preview
+		       p.preview_path IS NOT NULL AS has_preview, p.folder_scores
 		FROM photos p %s
 		ORDER BY p.taken_at NULLS LAST, p.id
 		LIMIT %d OFFSET %d`, whereSQL, limit, offset), params...)

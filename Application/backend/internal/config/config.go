@@ -32,9 +32,15 @@ type Config struct {
 
 	Python    string // runs the pipeline steps
 	Host      string // 127.0.0.1 on purpose: this app can run scripts and open files
+	// WEB_PASSWORD: with WEB_HOST=0.0.0.0, other devices (a phone) must log in with it; without it
+	// they are refused. This PC never needs it.
+	WebPassword string
 	Port      int
 	GuestPort int
 	GuestHost string // GUEST_HOST: 0.0.0.0 lets phones on the same Wi-Fi reach the guest app
+	// GUEST_PUBLIC_URL: the fixed https address of a permanent Cloudflare tunnel to the guest app
+	// (tunnel/cloudflared-config.example.yml). QR codes use it first. Only https addresses count.
+	GuestPublicURL string
 
 	// MEMORY_SAVER (auto, on, off; auto = on with 6 GB of RAM or less, like ai/low_memory.py): the
 	// face search worker (about 0.5 GB) starts at the first search, not with the server, and stops
@@ -138,6 +144,10 @@ func Load() (*Config, error) {
 	}
 	c.Python = env("PYTHON", venv)
 	c.Host = env("WEB_HOST", "127.0.0.1")
+	c.WebPassword = os.Getenv("WEB_PASSWORD")
+	if u := strings.TrimRight(strings.TrimSpace(os.Getenv("GUEST_PUBLIC_URL")), "/"); strings.HasPrefix(u, "https://") && !strings.ContainsAny(u, " \"'<>") {
+		c.GuestPublicURL = u
+	}
 	c.GuestHost = env("GUEST_HOST", "127.0.0.1")
 	c.MemorySaver = memorySaver(env("MEMORY_SAVER", "auto"))
 	idle, err := envInt("FACE_IDLE_MINUTES", 10)

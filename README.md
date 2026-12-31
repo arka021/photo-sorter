@@ -59,9 +59,9 @@ The original photos (the folder you import, a memory card on D:, ...) are only r
    The database is started from `Application/` (`cd Application`, then `docker compose up -d`).
    Guest selfie app: `cd Application/guest_app`, then `../ai/venv/Scripts/python.exe main.py`.
 
-   **All in one:** once the database container exists, `cd Application`, then `npm start`. It starts the database,
-   builds the page and the server, and runs the server and the guest app until Ctrl+C
-   (`npm run start:no-guest` leaves the guest app out).
+   **All in one:** once the database container exists, `cd Application`, then `npm start`. It starts the database
+   (and Docker Desktop when it is closed; nothing when a PostgreSQL without Docker already answers), builds the page
+   and the server, and runs the server and the guest app until Ctrl+C (`npm run start:no-guest` leaves the guest app out).
 
    Open http://127.0.0.1:3000 and click **Import folder**: give the client a name, pick the photo folder,
    and every step runs on its own (reading photo details, previews, duplicates, events, labels, faces, people, blur and eyes, best photos).
@@ -69,7 +69,37 @@ The original photos (the folder you import, a memory card on D:, ...) are only r
 
    - **Events / People**: click a photo to see it large and fix its event label in one click; click a person's name to name them.
    - **Duplicates**: for each group, **Confirm** moves the extra copies to the client's `Backup/Duplicate/` (never deleted), **Keep both** dismisses the group.
-   - **Update client folder** brings `Clients/<client>/` up to date (it is also built on import and after every move).
+   - **Update client folder** brings `Clients/<client>/` up to date (it is also built on import and after every move,
+     and after "Grouping into events", "Sorting into folders" or "Grouping people" run alone in Settings).
+   - **Check folders**: the photos sorting was not sure about ("review": sub-folder unclear, "unsorted": main folder
+     unclear), each with the model's two best guesses and how sure it was. One click moves a photo there.
+   - **People** › *Show pairs that may be the same person*: people whose faces are close, but not close enough to be
+     put together by themselves. **Same person** merges them, **Not the same** hides the pair for good. Pairs that are
+     together in many photos are left out (two people side by side).
+
+### Database backups
+
+Every import first saves the database to `Data/db-backups/auto-<date>-<time>.dump`, and the web app does it once a
+day while it is open. The newest 7 automatic copies are kept (`DB_BACKUP_KEEP`); backups you make yourself (any other
+name) are never removed. By hand: `cd Application/ai`, `venv\Scripts\python.exe backup_db.py`. Put one back
+(this replaces the database):
+
+```
+docker exec -i photo-sorter-db pg_restore -U photo -d photo_sorter --clean --if-exists < Data\db-backups\auto-....dump
+```
+
+### Opening the app from a phone
+
+The app opens without a password on this PC only. For other devices on the same Wi-Fi:
+
+1. In `Application/.env` set `WEB_HOST=0.0.0.0` and `WEB_PASSWORD=` a password of 8 characters or more, then restart.
+2. Allow port 3000 from the local network in Windows Firewall (once, as admin):
+   `netsh advfirewall firewall add rule name="Photo Sorter web app (same Wi-Fi)" dir=in action=allow protocol=TCP localport=3000 remoteip=localsubnet`
+3. On the phone open `http://<this PC's Wi-Fi address>:3000` and log in. The login lasts 30 days (or until the
+   password changes); after 5 wrong passwords that phone waits 10 minutes.
+
+Without `WEB_PASSWORD`, other devices get "opens only on its own PC". Never forward port 3000 to the internet: the
+app can run scripts and open files on this PC.
 
 ### Client folders
 
@@ -176,6 +206,34 @@ downloads their own photos: one by one, or the selected ones as a ZIP, original 
 - Limits: 30 selfies per internet address and 5 searches per phone number in 10 minutes, 12 MB per selfie.
 - Phone numbers are not verified (no SMS code), and a selfie can be a picture of somebody else.
 - RAW photos are given as the original RAW file, which many phones cannot open.
+- **WhatsApp:** guests can share the selected photos (up to 10 at a time, 1600 px copies) through the phone's share
+  sheet; this needs https (a tunnel), on plain Wi-Fi http the button stays hidden. **Tell friends on WhatsApp** sends
+  the event page's address, on any phone.
+
+#### Permanent guest address
+
+A quick tunnel gets a new address at every start, so printed QR codes stop working. A named Cloudflare tunnel keeps
+one address (needs a free Cloudflare account and a domain on Cloudflare):
+
+```
+winget install Cloudflare.cloudflared
+cloudflared tunnel login
+cloudflared tunnel create photo-guests
+cloudflared tunnel route dns photo-guests photos.example.com
+```
+
+Copy `Application/tunnel/cloudflared-config.example.yml` to `%USERPROFILE%\.cloudflared\config.yml`, fill in the
+tunnel id and your address, and run `cloudflared tunnel run photo-guests` (or `cloudflared service install` to start
+it with Windows). Put `GUEST_PUBLIC_URL=https://photos.example.com` in `Application/.env` and restart: every QR code
+then uses that address. The tunnel only leads to the guest app (port 8000), never to the web app.
+
+### Learning from the folders you fix
+
+Every photo keeps the model's own scores. After you have moved photos to the right folder (Check folders, or any
+folder), run **Suggest folder limits** in Settings (or `venv\Scripts\python.exe tune_folders.py`): it compares the
+scores with your choices and suggests limits for `ai/folder_rules.json`, for example
+`categories.marriage.sub_min_confidence.biday: now 0.85 ... suggest 0.75`. It changes nothing; put the numbers you
+like into the file and run "Sorting into folders" again. Written to `Data/reports/folder-tuning.txt` too.
 
 ### Guests and people
 
@@ -206,16 +264,30 @@ step, measured with 92 MB, 60-megapixel photos, on a PC without Intel graphics:
 | Picking the best photos (small CLIP) | 478 MB | 440 MB |
 | Making previews, faces, blur and eyes | 512, 631, 550 MB | same |
 | Face search worker, idle | 511 MB, always | **0**: starts at the first search, stops after 10 minutes |
-| Guest app, idle | 533 MB | **63 MB**; 5 MB after 15 minutes without a selfie |
+| Guest app, idle | 533 MB | **about 60 MB**; its face process (about 0.5 GB) stops after 15 minutes without a selfie |
 
 - **Memory saver** (`MEMORY_SAVER` in `.env`: `auto`, `on`, `off`; auto = on with 6 GB of RAM or less): smaller
   batches (4 photos for folders, 8 for picture vectors), face models only while they are used.
 - Without Intel graphics, folders use **ONNX Runtime** instead of PyTorch (`ai/sim_clip.py`; `CLIP_DEVICE=torch`
   goes back). Each model is converted once into `Data/models/clip_onnx/` (a minute; the conversion itself needs
   about 5 GB, so on a 4 GB PC copy that folder from a bigger PC, or let Windows use its page file once).
+- **Guest app:** the face models run in their own process (`ai/face_worker.py`), not in the guest app; the selfie
+  goes to it in memory, never to disk. When it stops after 15 minutes without a selfie, all of its memory goes back.
+- **Converted models to another PC:** on a PC that has them, `cd Application/ai`, `venv\Scripts\python.exe
+  models_pack.py pack` makes `Data/models/photo-sorter-models-<date>.zip` (about 1.5 GB: USB stick, not Git). On the
+  4 GB PC: `venv\Scripts\python.exe models_pack.py unpack <the zip>`. Every file is checked (SHA-256).
 - **Docker Desktop** takes about 1.5 GB by itself (the database inside it only about 100 MB). On a 4 GB PC
-  lower it in Docker Desktop → Settings → Resources, or install PostgreSQL 16 for Windows instead and set
-  `POSTGRES_HOST`/`POSTGRES_PORT` in `.env`.
+  lower it in Docker Desktop → Settings → Resources, or use PostgreSQL without Docker (below).
+
+#### PostgreSQL without Docker
+
+1. Install PostgreSQL 16 from https://www.postgresql.org/download/windows/ (remember the `postgres` password).
+2. Save the current data: `cd Application/ai`, `venv\Scripts\python.exe backup_db.py`.
+3. `cd Application`, then
+   `powershell -ExecutionPolicy Bypass -File database\setup_local_postgres.ps1 -RestoreFrom ..\Data\db-backups\auto-....dump`
+   It makes the user and database from `.env`, puts the backup in, and lets PostgreSQL listen on this PC only.
+   (Without `-RestoreFrom` it starts empty; the app makes the tables itself.)
+4. `.env`: `POSTGRES_HOST=127.0.0.1`, `POSTGRES_PORT=5432`. `docker stop photo-sorter-db`, then `npm start`.
 
 ### Developing the React app
 
@@ -233,11 +305,12 @@ cd Application/frontend && npm run dev
 | `POSTGRES_HOST` / `POSTGRES_PORT` | `localhost` / `5432` | pipeline, web |
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `photo_sorter` / `photo` / `change_me` | pipeline, web, docker |
 
-Set your own `POSTGRES_PASSWORD` before the first `docker compose up -d` (the database keeps the password it was
-created with; to change it later, run `ALTER USER photo WITH PASSWORD '...'` in psql and update `.env`). The database
-port listens on 127.0.0.1 only, so use `POSTGRES_HOST=127.0.0.1`.
 | `WEB_PORT` | `3000` | web |
 | `WEB_HOST` | `127.0.0.1` | web (local only on purpose: the app can run scripts and read local files) |
+| `WEB_PASSWORD` | (none) | web: other devices log in with it (8+ characters); without it they are refused |
+| `GUEST_PUBLIC_URL` | (none) | web: the permanent tunnel's https address, used in every QR code |
+| `DB_BACKUP_KEEP` | `7` | automatic database backups kept |
+| `DB_CONTAINER` | `photo-sorter-db` | backups: the Docker container (else a local `pg_dump` is used) |
 | `PYTHON` | `Application/ai/venv` Python | web, to run pipeline steps |
 | `PHOTO_SORTER_CLIENTS` | `Clients/` next to `Application/` | pipeline, web: where client folders are built |
 | `PHOTO_SORTER_DATA` | `Data/` next to `Application/` | pipeline, web, guest app: generated files |
@@ -256,4 +329,15 @@ port listens on 127.0.0.1 only, so use `POSTGRES_HOST=127.0.0.1`.
 | `MEMORY_SAVER` | `auto` | `on` / `off`; auto = on with 6 GB of RAM or less (see "PCs with 4 GB of RAM") |
 | `CLASSIFY_BATCH` | `16` (memory saver `4`) | folders: photos looked at a time |
 | `CLIP_DEVICE` | `auto` | folders: `auto` (Intel graphics, else ONNX Runtime), `onnx`, `torch` |
-| `FACE_IDLE_MINUTES`, `GUEST_FACE_IDLE_MINUTES` | `10`, `15` | memory saver: face models are let go after this long unused |
+| `FACE_IDLE_MINUTES`, `GUEST_FACE_IDLE_MINUTES` | `10`, `15` | face models are let go after this long unused (web app: with the memory saver; guest app: always) |
+
+Set your own `POSTGRES_PASSWORD` before the first `docker compose up -d` (the database keeps the password it was
+created with; to change it later, run `ALTER USER photo WITH PASSWORD '...'` in psql and update `.env`). The database
+port listens on 127.0.0.1 only, so use `POSTGRES_HOST=127.0.0.1`.
+
+## Tests
+
+```
+cd Application/backend && go test ./...
+cd Application/ai && venv\Scripts\python.exe -m unittest discover -s tests -v
+```

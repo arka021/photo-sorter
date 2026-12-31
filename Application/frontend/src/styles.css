@@ -677,3 +677,23 @@ section + .album-heading, .empty-state + .album-heading { margin: 34px 0 14px; }
 .people-search { width: 100%; max-width: 420px; margin-bottom: 16px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: inherit; font: inherit; }
 .people-search:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .person-phone { font-size: 13.5px; color: var(--muted); }
+
+/* Check folders tab */
+.folder-check > p.muted { margin: 4px 0 14px; }
+.check-section { margin-bottom: 26px; }
+.check-section h3 { margin: 0 0 2px; font-size: 16px; }
+.check-section > p { margin: 0 0 10px; }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
+.check-card { margin: 0; }
+.check-card .thumb { width: 100%; }
+.check-card figcaption { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
+.check-card .chip { cursor: pointer; font-size: 12.5px; }
+.check-card .chip .muted { margin-left: 4px; }
+
+/* People tab: pairs that may be the same person */
+.merge-suggest { margin: 0 0 16px; }
+.pair-list { display: grid; gap: 10px; margin-top: 12px; }
+.pair-card { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); max-width: 620px; }
+.pair-face { display: grid; justify-items: center; gap: 3px; color: inherit; text-decoration: none; }
+.pair-mid { display: grid; justify-items: center; gap: 6px; }
+.pair-score { font-weight: 600; }

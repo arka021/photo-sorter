@@ -10,7 +10,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Find your photos</title>
-  <link rel="stylesheet" href="/static/event.css?v=2">
+  <link rel="stylesheet" href="/static/event.css?v=3">
 </head>
 <body>
   <main class="card">
@@ -112,7 +112,9 @@
         <p class="error" id="results-error" role="alert" hidden></p>
         <p class="notice" id="results-notice" role="status" hidden></p>
         <button type="button" id="download" class="primary" disabled>Select photos to download</button>
+        <button type="button" id="share" class="whatsapp" disabled hidden>Share on WhatsApp</button>
       </div>
+      <a id="invite" class="invite" target="_blank" rel="noopener noreferrer">Tell friends on WhatsApp: they can find their photos too</a>
       <button type="button" class="link" id="new-selfie">Photos missing? Take another selfie</button>
       <button type="button" class="link" id="end">Finish on this phone</button>
     </section>
@@ -125,6 +127,6 @@
     </section>
   </main>
 
-  <script src="/static/event.js?v=3"></script>
+  <script src="/static/event.js?v=4"></script>
 </body>
 </html>

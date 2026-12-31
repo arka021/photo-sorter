@@ -6,7 +6,8 @@
 //  4. send it; the server answers with the numbers of the guest's photos and a session cookie
 //     (HttpOnly: this script cannot read it)
 //  5. gallery: thumbnails come PAGE at a time while scrolling; tap to select, download one photo
-//     or all selected ones as a ZIP
+//     or all selected ones as a ZIP; share them on WhatsApp (phones that can share files, over
+//     https), and send friends the event link on WhatsApp
 // The camera only works on https or on localhost. If it cannot open, the phone's own camera
 // app is offered instead (file input with capture="user").
 
@@ -17,6 +18,7 @@
   const api = '/api/event/' + encodeURIComponent(slug);
   const MAX_SIDE = 1280; // the selfie is made no bigger than this: enough for a face, quick to send
   const PAGE = 30;       // thumbnails loaded at a time
+  const SHARE_MAX = 10;  // photos shared on WhatsApp at a time: more is slow on a phone
   const RETRIES = 3;     // for a thumbnail on a slow network, before it asks for a tap
   let maxMb = 12;        // the server's own limit, from /api/event/<slug>
 
@@ -316,6 +318,9 @@
     $('download').disabled = n === 0;
     $('download').textContent = n === 0 ? 'Select photos to download'
       : n === 1 ? 'Download 1 photo' : 'Download ' + n + ' photos (ZIP)';
+    $('share').disabled = n === 0;
+    $('share').textContent = n > SHARE_MAX ? 'Share the first ' + SHARE_MAX + ' on WhatsApp'
+      : n > 1 ? 'Share ' + n + ' photos on WhatsApp' : 'Share on WhatsApp';
     showText($('results-notice'), '');
   }
 
@@ -399,6 +404,7 @@
     $('results-title').textContent = 'We found ' + many(photos.length) + ' of you';
     showText($('results-error'), '');
     show('results');
+    setInvite();
     showMore();
     updateCount();
   }
@@ -441,6 +447,50 @@
       showText($('results-notice'), notice);
     }
   });
+
+  // ---------- WhatsApp ----------
+  // the phone's share sheet (WhatsApp is in it) with the 1600 px copies of the selected photos.
+  // Only phones that can share files, and only over https: elsewhere the button stays hidden.
+  const canShareFiles = () => {
+    try {
+      return window.isSecureContext && !!navigator.canShare
+        && navigator.canShare({ files: [new File([''], 'x.jpg', { type: 'image/jpeg' })] });
+    } catch (e) { return false; }
+  };
+  $('share').hidden = !canShareFiles();
+
+  $('share').addEventListener('click', async () => {
+    const button = $('share');
+    const ids = photos.filter((id) => selected.has(id)).slice(0, SHARE_MAX);
+    button.disabled = true;
+    showText($('results-error'), '');
+    try {
+      const files = [];
+      for (const [i, id] of ids.entries()) {
+        button.textContent = 'Getting photo ' + (i + 1) + ' of ' + ids.length + '…';
+        let res;
+        try { res = await fetch(api + '/photos/' + id + '/share'); } catch (e) { throw new Error(OFFLINE); }
+        if (res.status === 401) { ended('Please take your selfie again.'); return; }
+        if (!res.ok) continue; // not available right now: share the others
+        const blob = await res.blob();
+        files.push(new File([blob], 'photo-' + id + '.jpg', { type: blob.type || 'image/jpeg' }));
+      }
+      if (!files.length) throw new Error('These photos are not available right now. Please ask the studio.');
+      await navigator.share({ files, text: $('event-name').textContent });
+    } catch (e) {
+      if (e.name !== 'AbortError') showText($('results-error'), e.message || 'Could not share. Please download instead.');
+    } finally {
+      updateCount();
+    }
+  });
+
+  // friends at the same event: the event page, sent as a WhatsApp message (works on any phone)
+  function setInvite() {
+    const name = $('event-name').textContent.trim();
+    const text = 'Find your photos from ' + (name || 'the event') + ': take a selfie here ' + location.origin + '/event/' + encodeURIComponent(slug);
+    $('invite').href = 'https://wa.me/?text=' + encodeURIComponent(text);
+  }
+  $('invite').addEventListener('click', setInvite); // the event name is known by then
 
   function ended(message) {
     photos = [];

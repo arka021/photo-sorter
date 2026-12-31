@@ -42,6 +42,16 @@ def container_running():
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+def local_pg_dump():
+    """pg_dump of a PostgreSQL installed on this PC: on PATH, or in its usual Windows folder."""
+    found = shutil.which("pg_dump")
+    if found:
+        return found
+    tools = sorted(Path(os.getenv("ProgramFiles", r"C:\Program Files"), "PostgreSQL").glob("*/bin/pg_dump.exe"),
+                   key=lambda p: int("".join(c for c in p.parent.parent.name if c.isdigit()) or 0), reverse=True)
+    return str(tools[0]) if tools else None
+
+
 def dump(target: Path):
     cfg = load_config()
     if container_running():
@@ -49,8 +59,8 @@ def dump(target: Path):
         cmd = ["docker", "exec", "-e", f"PGPASSWORD={cfg['password']}", CONTAINER,
                "pg_dump", "-U", cfg["user"], "-d", cfg["dbname"], "-Fc"]
         env = dict(os.environ, MSYS_NO_PATHCONV="1")
-    elif shutil.which("pg_dump"):
-        cmd = ["pg_dump", "-h", cfg["host"], "-p", str(cfg["port"]), "-U", cfg["user"], "-d", cfg["dbname"], "-Fc"]
+    elif local_pg_dump():
+        cmd = [local_pg_dump(), "-h", cfg["host"], "-p", str(cfg["port"]), "-U", cfg["user"], "-d", cfg["dbname"], "-Fc"]
         env = dict(os.environ, PGPASSWORD=cfg["password"])
     else:
         raise SystemExit("No database to back up: the Docker container is not running and pg_dump is not installed")

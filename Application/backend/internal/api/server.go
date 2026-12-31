@@ -114,12 +114,14 @@ func (s *Server) Handler() http.Handler {
 		"POST /api/guest/qr":           s.postGuestQR,
 
 		// guests and who they are in the photos
-		"GET /api/guests":                     s.getGuests,
-		"GET /api/guests/pending":             s.getGuestsPending,
-		"GET /api/guests/{id}/face":           s.getGuestFace,
-		"DELETE /api/guests/{id}":             s.deleteGuest,
-		"POST /api/guest-links/{id}/{action}": s.postGuestLink,
-		"POST /api/people/{cluster}/merge":    s.postPersonMerge,
+		"GET /api/guests":                          s.getGuests,
+		"GET /api/guests/pending":                  s.getGuestsPending,
+		"GET /api/guests/{id}/face":                s.getGuestFace,
+		"DELETE /api/guests/{id}":                  s.deleteGuest,
+		"POST /api/guest-links/{id}/{action}":      s.postGuestLink,
+		"POST /api/people/{cluster}/merge":         s.postPersonMerge,
+		"POST /api/people/{cluster}/not-same":      s.postPersonNotSame,
+		"GET /api/clients/{id}/people-suggestions": s.getPeopleSuggestions,
 
 		// import, export, pipeline
 		"POST /api/import":              s.postImport,
@@ -142,7 +144,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("/api/", wrap(func(http.ResponseWriter, *http.Request) error { return fail(404, "Unknown address") }))
 	mux.HandleFunc("/", s.page)
-	return mux
+	return newGuard(s.cfg.WebPassword).wrapHandler(mux)
 }
 
 // page serves the React build: a file when there is one, else index.html (React Router picks the page).
