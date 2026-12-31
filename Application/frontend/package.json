@@ -1,6 +1,6 @@
 {
   "name": "photo-sorter-frontend",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Photo Sorter web page (React + Vite). The build goes to dist/, served by the Go server in backend/.",
   "type": "module",

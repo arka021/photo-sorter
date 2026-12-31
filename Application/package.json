@@ -1,6 +1,6 @@
 {
   "name": "photo-sorter",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Runs the whole Photo Sorter: database, web page build, Go server and guest app.",
   "type": "module",

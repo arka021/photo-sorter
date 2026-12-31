@@ -2,6 +2,46 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.6.0] - 2026-12-31
+
+Better selfie search, similar photos and folders; runs on 4 GB PCs; backups, phone login, WhatsApp, and review tools.
+
+### Guest photos
+- A selfie that clearly matches one person also finds that person's side views and small faces in groups. Faces from
+  28 px can be added to photos scanned before (`scan_faces.py --add-missed`). In tests: 48% -> 85% of a guest's photos.
+- The QR code works on the same Wi-Fi when no tunnel runs (`GUEST_HOST=0.0.0.0`).
+- **Share on WhatsApp** (selected photos, 1600 px, via the phone's share sheet over https) and **Tell friends on
+  WhatsApp** (the event's address).
+- `GUEST_PUBLIC_URL`: a permanent Cloudflare tunnel's fixed address for every QR code (template in `tunnel/`).
+- The face models run in their own process (`ai/face_worker.py`); the guest app stays at about 60 MB. The selfie is
+  still never written to disk.
+
+### Sorting
+- Similar photos: a small CLIP model also groups the same picture taken up to a minute apart (`--compare` report).
+- Folders: a photo whose sub-folder is unclear goes to **review** instead of the closest sub-folder (`biday` needs 85%).
+  Every photo's scores are written to `Data/reports/folders-<client>.csv` and kept in the database.
+- **Check folders** tab: the photos sorting was unsure about, with the model's two best guesses as one-click buttons.
+- **Suggest folder limits** (`tune_folders.py`): learns from the photos you moved and suggests limits. Changes nothing.
+- Running events, folders or people alone also updates the client folder.
+
+### People
+- **Pairs that may be the same person** on the People tab: Same person (merge) or Not the same (hidden for good).
+
+### Running it
+- `npm start` in `Application/` runs everything; it opens Docker Desktop when it is closed, and skips Docker when a
+  PostgreSQL without Docker answers (`database/setup_local_postgres.ps1`).
+- **Automatic database backups**: before every import and once a day, the newest 7 kept (`backup_db.py`).
+- **Login for other devices**: with `WEB_HOST=0.0.0.0` and `WEB_PASSWORD`, a phone on the same Wi-Fi logs in; without
+  a password other devices are refused. This PC needs no login.
+- **4 GB PCs**: memory saver (`MEMORY_SAVER`), folders with ONNX Runtime instead of PyTorch (3.6 GB -> 1.3 GB),
+  face models only while used. `models_pack.py` takes the converted models to another PC.
+- The database port listens on 127.0.0.1 only.
+- Tests: `go test ./...` and `python -m unittest discover -s tests` in `ai/`.
+
+### Upgrading
+- The app adds the new columns and tables by itself. To add the small faces to photos scanned before:
+  `scan_faces.py --add-missed`, then `cluster_faces.py`. Run **Sorting into folders** once to keep every photo's scores.
+
 ## [1.5.0] - 2026-12-28
 
 Guests are linked to the people in the photos, with a review page. Search in People.
