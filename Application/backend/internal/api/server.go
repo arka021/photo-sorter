@@ -45,6 +45,7 @@ func (s *Server) Start() {
 	s.jobs.begin()
 	go s.faces.warmUp()
 	go s.watchGuestNames()
+	go s.backupDaily()
 }
 
 func (s *Server) Handler() http.Handler {

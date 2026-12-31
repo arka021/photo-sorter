@@ -5,6 +5,7 @@ package api
 import (
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -139,7 +140,8 @@ func (s *Server) postImportResume(w http.ResponseWriter, r *http.Request) error 
 	startIndex := min(intOf(row, "step_index"), len(tasks)-1)
 	client := intPtr(row, "client_id")
 	if client == nil {
-		startIndex = min(startIndex, 1) // no client yet: the scan step has to run (again)
+		// no client yet: the scan step has to run (again)
+		startIndex = min(startIndex, slices.IndexFunc(tasks, func(t task) bool { return t.id == "scan" }))
 	}
 	active, _ := number(row["active_seconds"])
 	err = s.jobs.start(jobMeta{
@@ -252,7 +254,12 @@ func (s *Server) postPipelineRun(w http.ResponseWriter, r *http.Request) error {
 		status["applied"] = J{"moved": moved, "skipped": skipped}
 		return ok(w, status)
 	}
-	err = s.jobs.start(jobMeta{kind: "step", title: st.Title}, []task{{id: st.ID, label: st.Title, args: fixedArgs(args...)}})
+	tasks := []task{{id: st.ID, label: st.Title, args: fixedArgs(args...)}}
+	if slices.Contains(updatesFolders, st.ID) {
+		org, _ := findStep("organize")
+		tasks = append(tasks, task{id: org.ID, label: org.Title, args: fixedArgs(org.Script)})
+	}
+	err = s.jobs.start(jobMeta{kind: "step", title: st.Title}, tasks)
 	if err != nil {
 		return err
 	}

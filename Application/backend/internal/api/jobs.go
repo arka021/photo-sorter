@@ -43,6 +43,7 @@ type step struct {
 }
 
 var steps = []step{
+	{ID: "backup", Script: "backup_db.py", Title: "Backing up the database", Detail: "Save a copy of the database to Data/db-backups/auto-<date>.dump (pg_dump) before anything changes. The last 7 automatic copies are kept (DB_BACKUP_KEEP); copies you made yourself are never removed. Also runs once a day while the app is open."},
 	{ID: "scan", Script: "scan_exif.py", Title: "Reading photo details", Detail: "Read EXIF (date, camera, size) of every JPG/RAW in a folder and register a client.", NeedsFolder: true},
 	{ID: "analyze", Script: "analyze_photos.py", Title: "Making small previews", Detail: "Read each new original once: SHA-256, an upright 1600 px work copy (draft decoding), a 512 px preview and pHash from it."},
 	{ID: "duplicates", Script: "find_duplicates.py", Title: "Finding duplicates", Detail: "Inside each client: group exact copies (same SHA-256) and look-alikes (pHash distance 8 or less, multi-index hashing)."},
@@ -57,10 +58,14 @@ var steps = []step{
 	{ID: "organize", Script: "client_folders.py", Title: "Building client folders", Detail: "Clients/<client>/<event>/: hard links from the same drive, checked copies from another drive (free space checked first); People/<person>/ as hard links. The source files are only read."},
 }
 
-var importSteps = []string{"scan", "analyze", "duplicates", "events", "classify", "faces", "cluster", "guests", "quality", "similar", "organize"}
+var importSteps = []string{"backup", "scan", "analyze", "duplicates", "events", "classify", "faces", "cluster", "guests", "quality", "similar", "organize"}
 
 // "Run all" in Settings for every client: everything except scan (needs a folder) and moving duplicates
-var runAllSteps = importSteps[1:]
+var runAllSteps = slices.DeleteFunc(slices.Clone(importSteps), func(id string) bool { return id == "scan" })
+
+// after these steps run alone (Settings > Advanced), the client folders are brought up to date too,
+// so Clients/<client>/ matches what the app shows
+var updatesFolders = []string{"events", "classify", "cluster"}
 
 func findStep(id string) (step, bool) {
 	i := slices.IndexFunc(steps, func(s step) bool { return s.ID == id })
@@ -661,6 +666,9 @@ func importTasks(folder, clientName string) []task {
 		t := task{id: id, label: s.Title, args: func(client *int) []string {
 			return []string{s.Script, "--client", strconv.Itoa(*client)}
 		}}
+		if id == "backup" {
+			t.args = fixedArgs(s.Script)
+		}
 		if id == "scan" {
 			// on Resume the client exists already: add the photos to it instead of a new client
 			t.args = func(client *int) []string {
