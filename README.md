@@ -232,6 +232,10 @@ cd Application/frontend && npm run dev
 | --- | --- | --- |
 | `POSTGRES_HOST` / `POSTGRES_PORT` | `localhost` / `5432` | pipeline, web |
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `photo_sorter` / `photo` / `change_me` | pipeline, web, docker |
+
+Set your own `POSTGRES_PASSWORD` before the first `docker compose up -d` (the database keeps the password it was
+created with; to change it later, run `ALTER USER photo WITH PASSWORD '...'` in psql and update `.env`). The database
+port listens on 127.0.0.1 only, so use `POSTGRES_HOST=127.0.0.1`.
 | `WEB_PORT` | `3000` | web |
 | `WEB_HOST` | `127.0.0.1` | web (local only on purpose: the app can run scripts and read local files) |
 | `PYTHON` | `Application/ai/venv` Python | web, to run pipeline steps |
